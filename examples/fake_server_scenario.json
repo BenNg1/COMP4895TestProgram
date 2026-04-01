@@ -1,0 +1,23 @@
+{
+  "keep_going": true,
+  "cases": [
+    {
+      "name": "observe-first-client-message",
+      "description": "Accept one connection and expect a BIG PDU from the client",
+      "steps": [
+        {
+          "action": "expect_message",
+          "version": 2
+        },
+        {
+          "action": "send_message",
+          "resource": 1,
+          "action_code": 1,
+          "direction": 1,
+          "status": 0,
+          "body_hex": "0000000000"
+        }
+      ]
+    }
+  ]
+}

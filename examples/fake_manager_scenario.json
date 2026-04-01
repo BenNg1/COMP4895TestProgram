@@ -1,0 +1,43 @@
+{
+  "keep_going": true,
+  "cases": [
+    {
+      "name": "register-then-activate",
+      "description": "Expect a server registration, reply, then request activation and expect an ACK",
+      "steps": [
+        {
+          "action": "expect_message",
+          "version": 2,
+          "resource": 0,
+          "action_code": 0,
+          "direction": 0,
+          "body_len": 5
+        },
+        {
+          "action": "send_message",
+          "resource": 0,
+          "action_code": 0,
+          "direction": 1,
+          "status": 0,
+          "body_hex": "7f00000101"
+        },
+        {
+          "action": "send_message",
+          "resource": 1,
+          "action_code": 0,
+          "direction": 0,
+          "status": 0,
+          "body_hex": "7f00000101"
+        },
+        {
+          "action": "expect_message",
+          "version": 2,
+          "resource": 1,
+          "action_code": 0,
+          "direction": 1,
+          "body_len": 5
+        }
+      ]
+    }
+  ]
+}
