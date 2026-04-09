@@ -111,10 +111,11 @@ During that session the tester can score:
 - legacy `ActivatedServer/Read` clients
 - RFC user create / login / logout
 - channel list and channel read
-- client `Message/Create` traffic
+- client `Message/Create`, `Message/Update`, and `Message/Delete` traffic
+- client `Messages/Read` history requests
 - whether a `10000`-byte client message was observed
 - whether the client stayed connected after the fake server echoed a normal message and a `10000`-byte message back
-- optional `Messages/Read` and `Users/Read` requests
+- optional `Users/Read` requests
 
 If you want the report to enforce RFC version `0.3` exactly, add `--strict rfc`.
 If you want to exercise the send-side checks, keep the client open after it logs in and send at least one normal message plus one `10000`-character message while the tester is running. The receive-side echo checks are triggered from those sends, so the tester will not immediately inject a long message the moment the client connects.
@@ -133,7 +134,7 @@ python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --s
 ```
 
 Destructive response-abuse cases such as bad-version, oversized, and truncated responses still require a fresh client launch between cases, so they are only auto-run when `--launch` is provided. Without `--launch`, those cases are reported as skipped instead of timing out waiting for a reconnect.
-When `--input-script` is provided, the tester replays scripted stdin input to each launched client process in the background. This turns line-oriented chat actions such as sending a normal message, sending a `10000`-character message, requesting lists, and logging out into fully automated steps.
+When `--input-script` is provided, the tester replays scripted stdin input to each launched client process in the background. This turns line-oriented chat actions such as sending a normal message, sending a `10000`-character message, requesting history, editing or deleting messages, requesting lists, and logging out into fully automated steps.
 
 ### Test the real server manager
 
@@ -254,6 +255,7 @@ Example:
 ```
 
 The included starter script is [examples/chat_client_input_script.json](/d:/Code/BCIT/Comp4985/COMP4895TestProgram/examples/chat_client_input_script.json). Adjust the commands and delays to match your client's actual UI flow.
+If your client supports message history, edit, or delete through slash commands or menu actions, add those client-specific steps to your input script so the new `client-messages-read`, `client-message-edit`, and `client-message-delete` stages are exercised automatically.
 
 ## Notes
 
