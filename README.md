@@ -15,6 +15,8 @@ This package is built against the server-manager wire format in your uploaded pr
 - big-endian body length
 - server registration / activation / active-server lookup / log forwarding
 
+For `fake-server`, the harness also supports RFC-style chat/client flows from your `0.3.rfc.txt`, including user, channel, message, history, and user-list message types.
+
 ## What this version can verify now
 
 ### `fake-manager`
@@ -35,13 +37,16 @@ When `--target client` is used, built-in cases:
 
 Built-in cases:
 
+- `client-chat-edge-session`
 - `client-active-server-read-request`
 - `client-connect-observe`
 - `client-bad-version-response`
 - `client-oversized-response`
 - `client-truncated-response`
 
-Because the uploaded files define the **manager/server** side more clearly than the **client/server** message set, `fake-server` also supports scenario JSON files for custom client-facing protocol flows.
+`client-chat-edge-session` is the default session-style client test. It supports the common client pattern where the binary first asks for an activated server, disconnects, and then reconnects to the returned fake server address on the same port. It records the stages it sees and checks message edge cases once the client starts chatting.
+
+Because the uploaded files define the **manager/server** side more clearly than the **client/server** message set, `fake-server` still supports scenario JSON files for custom client-facing protocol flows.
 
 ### `real-manager`
 
@@ -88,24 +93,40 @@ python -m COMP4895TestProgram --mode fake-manager --target client --host 0.0.0.0
 ```
 
 The built-in `client-chat-session` case accepts the manager discovery request, then handles the follow-up account creation, login, and empty channel-list flow on the same port so `client-mark` can stay connected long enough for integration testing.
+The report now breaks that session into stage-level results such as `client-discovery`, `client-account-create`, `client-login`, and `client-channel-list`.
 
 ### Test a client binary against a fake server
 
 Manual launch:
 
 ```bash
-python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --suite basic
+python -m COMP4895TestProgram --mode fake-server --target client --host 0.0.0.0 --port 9100 --suite all --timeout 30 --report client-report.md
 ./client 127.0.0.1 9100
 ```
 
-`basic` is the normal one-shot client test: it expects an `ActivatedServer/Read/Request` and replies with `0.0.0.0` / id `0`.
-Use `--case client-connect-observe` when you only want to inspect the first client message without grading the normal request/response flow.
+The default `fake-server` path now runs `client-chat-edge-session`, which keeps the suite together across the client's initial activated-server lookup and its follow-up reconnect to the fake chat server.
+During that session the tester can score:
+
+- connection and protocol version
+- legacy `ActivatedServer/Read` clients
+- RFC user create / login / logout
+- channel list and channel read
+- client `Message/Create` traffic
+- whether a `10000`-byte client message was observed
+- whether the client stayed connected after the fake server echoed a normal message and a `10000`-byte message back
+- optional `Messages/Read` and `Users/Read` requests
+
+If you want the report to enforce RFC version `0.3` exactly, add `--strict rfc`.
+If you want to exercise the send-side checks, keep the client open after it logs in and send at least one normal message plus one `10000`-character message while the tester is running. The receive-side echo checks are triggered from those sends, so the tester will not immediately inject a long message the moment the client connects.
+Use `--case client-connect-observe` when you only want to inspect the first client message without grading the full session flow.
 
 Auto-launch:
 
 ```bash
-python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --suite abuse --launch "./client 127.0.0.1 9100"
+python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --suite all --launch "./client 127.0.0.1 9100"
 ```
+
+Destructive response-abuse cases such as bad-version, oversized, and truncated responses still require a fresh client launch between cases, so they are only auto-run when `--launch` is provided. Without `--launch`, those cases are reported as skipped instead of timing out waiting for a reconnect.
 
 ### Test the real server manager
 
@@ -143,7 +164,8 @@ python -m COMP4895TestProgram --mode real-manager --port 9000 --suite all --mana
 - `--verbose`
 - `--report FILE`
   Supports `.txt`, `.json`, `.md`, and `.markdown`
-- `--keep-going`
+- `--keep-going` continue running all tests after failures
+- `--fail-fast` stop at the first failure
 - `--max-body N` default `1048576`
 - `--oversize-len N` default `1000000`
 - `--slow-send-delay SEC`
@@ -195,6 +217,8 @@ Supported scenario steps:
 - This harness is strongest on the server-manager contract because that part is clearly defined in the uploaded project files.
 - `fake-server` is intentionally more configurable because the exact client/server message set is not fully fixed by the files you uploaded here.
 - Fake-peer modes open the listening socket before the target is launched, and they relaunch the target for each case so multi-case suites produce cleaner results.
+- For `fake-server --target client`, the default chat suite now keeps one connection open and records multiple stage results from that session, which avoids the old reconnect timeout problem during manual client testing.
+- The tester now continues through the full suite by default and produces the final report at the end. Use `--fail-fast` if you want the older stop-on-first-failure behavior.
 - Some abuse tests can only truly grade peer robustness when `--launch` is used, because then the tester can see whether the launched process stayed alive.
 - On Windows, `--launch` can start normal Windows executables directly. If the target is a Linux ELF binary, launch it from WSL or pass an explicit `wsl.exe ...` command.
 - `client-mark` speaks to the manager using the same 8-byte BIG header format, but it expects discovery, account-create, login/logout, and channel-list request/response types rather than the simpler server-registration flow.
