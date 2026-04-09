@@ -11,6 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from typing import Optional
 
+from .input_script import InputScriptError, InputScriptRunner
 from .process_utils import LaunchError, LaunchHandle, launch_command
 from .proto import (
     ACTION_CREATE,
@@ -84,6 +85,7 @@ class Config:
     fuzz_count: int
     manager_log_file: Optional[str]
     scenario: Optional[str]
+    input_script: Optional[str]
 
 
 def parse_args(argv: list[str]) -> Config:
@@ -110,6 +112,7 @@ def parse_args(argv: list[str]) -> Config:
     p.add_argument("--fuzz-count", type=int, default=25)
     p.add_argument("--manager-log-file", help="Optional manager log path for log-write test")
     p.add_argument("--scenario", help="JSON scenario file for fake-server or fake-manager scripted cases")
+    p.add_argument("--input-script", help="Optional text or JSON script to replay to a launched process stdin")
     p.set_defaults(keep_going=True)
     ns = p.parse_args(argv)
     return Config(**vars(ns))
@@ -120,9 +123,13 @@ class BigBlackBoxTester:
         self.cfg = cfg
         self.reporter = Reporter(verbose=cfg.verbose)
         self.launch_handle: Optional[LaunchHandle] = None
+        self.input_script_runner: Optional[InputScriptRunner] = None
 
     def run(self) -> int:
         try:
+            if self.cfg.input_script and not self.cfg.launch:
+                self.reporter.fail("configuration", "--input-script requires --launch")
+                return 1
             if self.cfg.mode == "real-manager" and self.cfg.manager_cmd:
                 try:
                     self.launch_handle = launch_command(self.cfg.manager_cmd, cwd=self.cfg.cwd)
@@ -236,13 +243,18 @@ class BigBlackBoxTester:
     def _run_fake_case_with_optional_launch(self, server_sock: socket.socket, case_name: str, runner) -> bool:
         try:
             if self.cfg.launch:
-                self.launch_handle = launch_command(self.cfg.launch, cwd=self.cfg.cwd)
+                self.launch_handle = launch_command(self.cfg.launch, cwd=self.cfg.cwd, stdin_pipe=bool(self.cfg.input_script))
+                self._start_input_script_runner(case_name)
                 time.sleep(0.2)
             return runner(server_sock, case_name)
         except LaunchError as exc:
             self.reporter.fail(case_name, str(exc))
             return False
+        except InputScriptError as exc:
+            self.reporter.fail(case_name, str(exc))
+            return False
         finally:
+            self._stop_input_script_runner(case_name)
             if self.launch_handle:
                 self.launch_handle.terminate()
                 self.launch_handle = None
@@ -250,19 +262,38 @@ class BigBlackBoxTester:
     def _run_fake_scenario_with_optional_launch(self, server_sock: socket.socket, case_name: str) -> None:
         try:
             if self.cfg.launch:
-                self.launch_handle = launch_command(self.cfg.launch, cwd=self.cfg.cwd)
+                self.launch_handle = launch_command(self.cfg.launch, cwd=self.cfg.cwd, stdin_pipe=bool(self.cfg.input_script))
+                self._start_input_script_runner(case_name)
                 time.sleep(0.2)
             conn, _ = self._accept_case_connection(server_sock, case_name)
             with closing(conn):
                 ScenarioRunner(conn, self.reporter, self.cfg.timeout, self.cfg.max_body, self.cfg.slow_send_delay).run(self.cfg.scenario)
         except LaunchError as exc:
             self.reporter.fail(case_name, str(exc))
+        except InputScriptError as exc:
+            self.reporter.fail(case_name, str(exc))
         except Exception as exc:
             self.reporter.fail(case_name, str(exc))
         finally:
+            self._stop_input_script_runner(case_name)
             if self.launch_handle:
                 self.launch_handle.terminate()
                 self.launch_handle = None
+
+    def _start_input_script_runner(self, case_name: str) -> None:
+        if not self.cfg.input_script or not self.launch_handle:
+            return
+        self.input_script_runner = InputScriptRunner(self.launch_handle, self.cfg.input_script)
+        self.input_script_runner.start()
+
+    def _stop_input_script_runner(self, case_name: str) -> None:
+        if not self.input_script_runner:
+            return
+        self.input_script_runner.stop()
+        self.input_script_runner.join(timeout=1.0)
+        if self.input_script_runner.error:
+            self.reporter.fail(f"{case_name}-input-script", f"input script failed: {self.input_script_runner.error}")
+        self.input_script_runner = None
 
     def _accept_case_connection(self, server_sock: socket.socket, case_name: str) -> tuple[socket.socket, tuple[str, int]]:
         try:
@@ -1100,7 +1131,22 @@ class BigBlackBoxTester:
         if rc is None:
             self.reporter.pass_(case_name, details + "; launched process is still running")
         else:
-            self.reporter.fail(case_name, details + f"; launched process exited rc={rc}")
+            if self._is_clean_process_exit(rc):
+                self.reporter.pass_(case_name, details + f"; launched process exited cleanly rc={rc}")
+            else:
+                self.reporter.fail(case_name, details + f"; launched process exited abnormally rc={rc}")
+
+    @staticmethod
+    def _is_clean_process_exit(rc: int) -> bool:
+        if rc < 0:
+            return False
+        # Native Windows crash codes commonly appear as large NTSTATUS values.
+        if os.name == "nt" and rc >= 0xC0000000:
+            return False
+        # POSIX shells often report signal deaths as 128 + signal number.
+        if 128 <= rc <= 192:
+            return False
+        return True
 
 
 def main(argv: Optional[list[str]] = None) -> int:

@@ -126,7 +126,14 @@ Auto-launch:
 python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --suite all --launch "./client 127.0.0.1 9100"
 ```
 
+Auto-launch with backend input automation:
+
+```bash
+python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --suite all --timeout 30 --launch "./client 127.0.0.1 9100" --input-script examples/chat_client_input_script.json --report client-report.md
+```
+
 Destructive response-abuse cases such as bad-version, oversized, and truncated responses still require a fresh client launch between cases, so they are only auto-run when `--launch` is provided. Without `--launch`, those cases are reported as skipped instead of timing out waiting for a reconnect.
+When `--input-script` is provided, the tester replays scripted stdin input to each launched client process in the background. This turns line-oriented chat actions such as sending a normal message, sending a `10000`-character message, requesting lists, and logging out into fully automated steps.
 
 ### Test the real server manager
 
@@ -158,6 +165,7 @@ python -m COMP4895TestProgram --mode real-manager --port 9000 --suite all --mana
 - `--case CASE`
 - `--timeout SECONDS` default `3.0`
 - `--launch CMD`
+- `--input-script FILE`
 - `--manager-cmd CMD`
 - `--cwd PATH`
 - `--strict {impl,rfc}`
@@ -212,6 +220,41 @@ Supported scenario steps:
 }
 ```
 
+## Input Script Format
+
+Use `--input-script` with `--launch` when you want the tester to drive a launched client in the background.
+
+Supported formats:
+
+- Plain text: each line is sent to the client stdin as-is
+- JSON: either a top-level array of steps or an object with `"steps": [...]`
+
+Supported JSON step shapes:
+
+- `"hello"` sends `hello\n`
+- `{ "sleep": 1.5 }` waits before the next action
+- `{ "text": "hello" }` sends `hello\n`
+- `{ "text": "x", "repeat": 10000 }` sends a `10000`-character line
+- `{ "text": "/logout", "delay_before": 0.5 }` waits and then sends a line
+- `{ "hex": "1b5b41" }` sends raw bytes
+
+Example:
+
+```json
+{
+  "steps": [
+    { "sleep": 2.0 },
+    { "text": "hello from automated tester" },
+    { "sleep": 0.5 },
+    { "text": "x", "repeat": 10000 },
+    { "sleep": 0.5 },
+    { "text": "/logout" }
+  ]
+}
+```
+
+The included starter script is [examples/chat_client_input_script.json](/d:/Code/BCIT/Comp4985/COMP4895TestProgram/examples/chat_client_input_script.json). Adjust the commands and delays to match your client's actual UI flow.
+
 ## Notes
 
 - This harness is strongest on the server-manager contract because that part is clearly defined in the uploaded project files.
@@ -220,5 +263,7 @@ Supported scenario steps:
 - For `fake-server --target client`, the default chat suite now keeps one connection open and records multiple stage results from that session, which avoids the old reconnect timeout problem during manual client testing.
 - The tester now continues through the full suite by default and produces the final report at the end. Use `--fail-fast` if you want the older stop-on-first-failure behavior.
 - Some abuse tests can only truly grade peer robustness when `--launch` is used, because then the tester can see whether the launched process stayed alive.
+- For launched abuse tests, the tester now treats either "stayed running" or "exited cleanly" as a pass. It only fails the case when the process exit looks abnormal, such as a likely crash or signal-style termination.
+- `--input-script` is designed for launched, line-oriented clients. On Windows, when it launches a Linux ELF client through `wsl.exe`, the tester now tries to allocate a pseudo-terminal via `script` inside WSL so stdin-driven TUIs have a better chance of working.
 - On Windows, `--launch` can start normal Windows executables directly. If the target is a Linux ELF binary, launch it from WSL or pass an explicit `wsl.exe ...` command.
 - `client-mark` speaks to the manager using the same 8-byte BIG header format, but it expects discovery, account-create, login/logout, and channel-list request/response types rather than the simpler server-registration flow.

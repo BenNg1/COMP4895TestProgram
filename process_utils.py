@@ -74,7 +74,7 @@ def _windows_to_wsl_path(path: str) -> str:
     return f"/mnt/{drive}/{tail}" if drive else win_path.as_posix()
 
 
-def _maybe_wrap_wsl(argv: list[str], cwd: Optional[str]) -> tuple[list[str], str]:
+def _maybe_wrap_wsl(argv: list[str], cwd: Optional[str], *, tty: bool = False) -> tuple[list[str], str]:
     resolved = _resolve_executable(argv, cwd)
     if os.name != "nt" or not resolved or not _is_elf_binary(resolved):
         return argv, argv[0]
@@ -86,18 +86,27 @@ def _maybe_wrap_wsl(argv: list[str], cwd: Optional[str]) -> tuple[list[str], str
     wrapped = ["wsl.exe"]
     if cwd:
         wrapped.extend(["--cd", _windows_to_wsl_path(cwd)])
-    wrapped.append("--")
-    wrapped.extend(linux_argv)
+    if tty:
+        linux_cmd = " ".join(shlex.quote(arg) for arg in linux_argv)
+        bash_script = (
+            "if command -v script >/dev/null 2>&1; then "
+            f"exec script -qfec {shlex.quote(linux_cmd)} /dev/null; "
+            f"else exec {linux_cmd}; fi"
+        )
+        wrapped.extend(["--", "bash", "-lc", bash_script])
+    else:
+        wrapped.append("--")
+        wrapped.extend(linux_argv)
     return wrapped, str(resolved)
 
 
-def launch_command(command: str, cwd: Optional[str] = None) -> LaunchHandle:
+def launch_command(command: str, cwd: Optional[str] = None, *, stdin_pipe: bool = False) -> LaunchHandle:
     argv = _split_command(command)
     if not argv:
         raise LaunchError("launch command is empty")
-    argv, display_command = _maybe_wrap_wsl(argv, cwd)
+    argv, display_command = _maybe_wrap_wsl(argv, cwd, tty=stdin_pipe)
     try:
-        proc = subprocess.Popen(argv, cwd=cwd)
+        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin_pipe else None)
     except OSError as exc:
         raise LaunchError(f"failed to launch {display_command}: {exc}") from exc
     return LaunchHandle(process=proc, command=command)

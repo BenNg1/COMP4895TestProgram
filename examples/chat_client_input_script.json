@@ -1,0 +1,35 @@
+{
+  "steps": [
+    {
+      "sleep": 2.0
+    },
+    {
+      "text": "hello from automated tester"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "text": "x",
+      "repeat": 10000
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "text": "/users"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "text": "/history"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "text": "/logout"
+    }
+  ]
+}
