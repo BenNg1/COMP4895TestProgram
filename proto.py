@@ -112,6 +112,19 @@ def send_message(
     sock.sendall(header + body)
 
 
+def send_typed_message(
+    sock: socket.socket,
+    msg_type: int,
+    status: int = STATUS_OK,
+    body: bytes = b"",
+    *,
+    version: int = PROTOCOL_VERSION,
+    padding: int = 0,
+) -> None:
+    header = struct.pack("!BBBBI", version, msg_type, status, padding, len(body))
+    sock.sendall(header + body)
+
+
 def send_raw(sock: socket.socket, data: bytes, *, slow_send_delay: float = 0.0) -> None:
     if slow_send_delay <= 0:
         sock.sendall(data)

@@ -57,6 +57,8 @@ class Reporter:
         with open(path, "w", encoding="utf-8") as f:
             if path.lower().endswith(".json"):
                 json.dump(payload, f, indent=2)
+            elif path.lower().endswith((".md", ".markdown")):
+                f.write(self._markdown_report())
             else:
                 for r in self.results:
                     f.write(f"[{r.status}] {r.name}\n")
@@ -68,3 +70,45 @@ class Reporter:
                     f.write("\n")
                 s = self.summary()
                 f.write(f"Summary: {s['PASS']} passed, {s['FAIL']} failed, {s['SKIP']} skipped\n")
+
+    def _markdown_report(self) -> str:
+        counts = self.summary()
+        lines = [
+            "# Test Report",
+            "",
+            "## Summary",
+            "",
+            "| Status | Count |",
+            "| --- | ---: |",
+            f"| PASS | {counts.get('PASS', 0)} |",
+            f"| FAIL | {counts.get('FAIL', 0)} |",
+            f"| SKIP | {counts.get('SKIP', 0)} |",
+            "",
+            "## Results",
+            "",
+            "| Test | Status |",
+            "| --- | --- |",
+        ]
+        for r in self.results:
+            lines.append(f"| {self._md_escape_inline(r.name)} | {r.status} |")
+        for r in self.results:
+            lines.extend(
+                [
+                    "",
+                    f"### {r.name}",
+                    "",
+                    f"- Status: `{r.status}`",
+                ]
+            )
+            if r.details:
+                lines.extend(["- Details:", "", "```text", r.details.rstrip(), "```"])
+            if r.extra:
+                lines.extend(["- Extra:"])
+                for k, v in r.extra.items():
+                    lines.append(f"  - {k}: {v}")
+        lines.append("")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _md_escape_inline(text: str) -> str:
+        return text.replace("|", "\\|").replace("\n", " ")

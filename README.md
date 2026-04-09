@@ -27,10 +27,15 @@ Built-in cases:
 - `server-oversized-response`
 - `server-truncated-response`
 
+When `--target client` is used, built-in cases:
+
+- `client-chat-session`
+
 ### `fake-server`
 
 Built-in cases:
 
+- `client-active-server-read-request`
 - `client-connect-observe`
 - `client-bad-version-response`
 - `client-oversized-response`
@@ -63,29 +68,43 @@ Built-in cases:
 Manual launch:
 
 ```bash
-python -m big_blackbox_tester --mode fake-manager --target server --port 9000 --suite basic
+python -m COMP4895TestProgram --mode fake-manager --target server --port 9000 --suite basic
 ./server 127.0.0.1 9000
 ```
 
 Auto-launch:
 
 ```bash
-python -m big_blackbox_tester --mode fake-manager --target server --port 9000 --suite all --launch "./server 127.0.0.1 9000"
+python -m COMP4895TestProgram --mode fake-manager --target server --port 9000 --suite all --launch "./server 127.0.0.1 9000"
 ```
+
+### Test `client-mark` against a fake manager
+
+Manual launch:
+
+```bash
+python -m COMP4895TestProgram --mode fake-manager --target client --host 0.0.0.0 --port 9100 --suite basic --report client-mark-report.md
+./client-mark -m 192.168.1.149 -p 9100
+```
+
+The built-in `client-chat-session` case accepts the manager discovery request, then handles the follow-up account creation, login, and empty channel-list flow on the same port so `client-mark` can stay connected long enough for integration testing.
 
 ### Test a client binary against a fake server
 
 Manual launch:
 
 ```bash
-python -m big_blackbox_tester --mode fake-server --target client --port 9100 --suite basic
+python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --suite basic
 ./client 127.0.0.1 9100
 ```
+
+`basic` is the normal one-shot client test: it expects an `ActivatedServer/Read/Request` and replies with `0.0.0.0` / id `0`.
+Use `--case client-connect-observe` when you only want to inspect the first client message without grading the normal request/response flow.
 
 Auto-launch:
 
 ```bash
-python -m big_blackbox_tester --mode fake-server --target client --port 9100 --suite abuse --launch "./client 127.0.0.1 9100"
+python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --suite abuse --launch "./client 127.0.0.1 9100"
 ```
 
 ### Test the real server manager
@@ -93,19 +112,19 @@ python -m big_blackbox_tester --mode fake-server --target client --port 9100 --s
 If the manager is already running on `127.0.0.1:9000`:
 
 ```bash
-python -m big_blackbox_tester --mode real-manager --port 9000 --suite basic
+python -m COMP4895TestProgram --mode real-manager --port 9000 --suite basic
 ```
 
 If you want the harness to launch it:
 
 ```bash
-python -m big_blackbox_tester --mode real-manager --port 9000 --suite all --manager-cmd "./server-manager 9000"
+python -m COMP4895TestProgram --mode real-manager --port 9000 --suite all --manager-cmd "./server-manager 9000"
 ```
 
 If you want to verify log writing too:
 
 ```bash
-python -m big_blackbox_tester --mode real-manager --port 9000 --suite all --manager-cmd "./server-manager 9000" --manager-log-file ./servermanager.log
+python -m COMP4895TestProgram --mode real-manager --port 9000 --suite all --manager-cmd "./server-manager 9000" --manager-log-file ./servermanager.log
 ```
 
 ## CLI arguments
@@ -123,6 +142,7 @@ python -m big_blackbox_tester --mode real-manager --port 9000 --suite all --mana
 - `--strict {impl,rfc}`
 - `--verbose`
 - `--report FILE`
+  Supports `.txt`, `.json`, `.md`, and `.markdown`
 - `--keep-going`
 - `--max-body N` default `1048576`
 - `--oversize-len N` default `1000000`
@@ -138,13 +158,13 @@ Use `--scenario` when you want custom scripted client/server flows.
 Example fake server:
 
 ```bash
-python -m big_blackbox_tester --mode fake-server --target client --port 9100 --scenario examples/fake_server_scenario.json
+python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --scenario examples/fake_server_scenario.json
 ```
 
 Example fake manager:
 
 ```bash
-python -m big_blackbox_tester --mode fake-manager --target server --port 9000 --scenario examples/fake_manager_scenario.json
+python -m COMP4895TestProgram --mode fake-manager --target server --port 9000 --scenario examples/fake_manager_scenario.json
 ```
 
 Supported scenario steps:
@@ -154,6 +174,8 @@ Supported scenario steps:
 - `send_raw_hex`
 - `sleep`
 - `close`
+
+`expect_message` can also verify `body_hex` and `body_utf8` for more specific client/server checks.
 
 ### Example step format
 
@@ -172,4 +194,7 @@ Supported scenario steps:
 
 - This harness is strongest on the server-manager contract because that part is clearly defined in the uploaded project files.
 - `fake-server` is intentionally more configurable because the exact client/server message set is not fully fixed by the files you uploaded here.
+- Fake-peer modes open the listening socket before the target is launched, and they relaunch the target for each case so multi-case suites produce cleaner results.
 - Some abuse tests can only truly grade peer robustness when `--launch` is used, because then the tester can see whether the launched process stayed alive.
+- On Windows, `--launch` can start normal Windows executables directly. If the target is a Linux ELF binary, launch it from WSL or pass an explicit `wsl.exe ...` command.
+- `client-mark` speaks to the manager using the same 8-byte BIG header format, but it expects discovery, account-create, login/logout, and channel-list request/response types rather than the simpler server-registration flow.
