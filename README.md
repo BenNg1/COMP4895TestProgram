@@ -109,10 +109,21 @@ During that session the tester can score:
 
 - connection and protocol version
 - legacy `ActivatedServer/Read` clients
+- reconnect-after-discovery behavior
+- zeroed header padding / reserved byte usage
+- auth consistency across requests
 - RFC user create / login / logout
+- user-read lookups
+- user-create `UserId=0` behavior
+- login/logout status-byte correctness
 - channel list and channel read
+- channel-list and channel-read request structure
 - client `Message/Create`, `Message/Update`, and `Message/Delete` traffic
 - client `Messages/Read` history requests
+- history-request structure checks
+- users-read request structure checks
+- channel consistency across message-related requests
+- monotonic message-create timestamps
 - whether a `10000`-byte client message was observed
 - whether the client stayed connected after the fake server echoed a normal message and a `10000`-byte message back
 - optional `Users/Read` requests
