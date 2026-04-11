@@ -6,6 +6,7 @@ import select
 import socket
 import struct
 import sys
+import threading
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -69,6 +70,7 @@ RFC_CHAT_CHANNEL_ID = 1
 RFC_CHAT_USER_ID = 1
 RFC_LONG_MESSAGE_LEN = 10_000
 RFC_CHAT_CHANNEL_NAME = "general"
+FAKE_MANAGER_SETUP_IDLE_TIMEOUT = 2.0
 
 
 @dataclass
@@ -390,27 +392,65 @@ class BigBlackBoxTester:
 
             observed: list[str] = []
             stage_results: dict[str, tuple[str, str]] = {}
-            session_state: dict[str, object] = {"messages": {}}
-            deadline = time.time() + self.cfg.timeout
-            while time.time() < deadline:
+            session_state: dict[str, object] = {"messages": {}, "last_activity_time": time.time()}
+            observed_lock = threading.Lock()
+            active_lock = threading.Lock()
+            active_connections: set[socket.socket] = set()
+            workers: list[threading.Thread] = []
+
+            def worker(conn: socket.socket, addr: tuple[str, int]) -> None:
+                local_observed: list[str] = []
+                try:
+                    with closing(conn):
+                        conn_timeout = self.cfg.timeout
+                        if not session_state.get("selected_channel_id"):
+                            conn_timeout = min(self.cfg.timeout, FAKE_MANAGER_SETUP_IDLE_TIMEOUT)
+                        conn.settimeout(conn_timeout)
+                        local_observed.extend(self._handle_client_chat_connection(conn, addr, stage_results, session_state))
+                finally:
+                    with observed_lock:
+                        observed.extend(local_observed)
+                    with active_lock:
+                        active_connections.discard(conn)
+
+            while time.time() < float(session_state.get("last_activity_time", time.time())) + self.cfg.timeout:
+                deadline = float(session_state.get("last_activity_time", time.time())) + self.cfg.timeout
                 remaining = max(0.05, deadline - time.time())
                 server_sock.settimeout(remaining)
                 try:
                     conn, addr = server_sock.accept()
                 except socket.timeout:
                     break
+                session_state["last_activity_time"] = time.time()
                 if "client-connect" not in stage_results:
                     stage_results["client-connect"] = ("PASS", f"client connected from {addr[0]}:{addr[1]}")
                 else:
-                    observed.append(f"client reconnected from {addr[0]}:{addr[1]}")
+                    with observed_lock:
+                        observed.append(f"client reconnected from {addr[0]}:{addr[1]}")
                     if "client-active-server-read-request" in stage_results:
                         stage_results["client-reconnect-after-active-server"] = (
                             "PASS",
                             f"client reconnected from {addr[0]}:{addr[1]} after the active-server lookup",
                         )
-                with closing(conn):
-                    conn.settimeout(self.cfg.timeout)
-                    observed.extend(self._handle_client_chat_connection(conn, addr, stage_results, session_state))
+                with active_lock:
+                    active_connections.add(conn)
+                thread = threading.Thread(target=worker, args=(conn, addr), daemon=True)
+                thread.start()
+                workers.append(thread)
+
+            with active_lock:
+                lingering_connections = list(active_connections)
+            for conn in lingering_connections:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            for worker_thread in workers:
+                worker_thread.join(timeout=max(0.5, min(2.0, self.cfg.timeout)))
 
             if not observed and not stage_results:
                 stage_results["client-connect"] = (
@@ -496,6 +536,13 @@ class BigBlackBoxTester:
                     if stage_name in {"client-message-edit", "client-message-delete", "client-messages-read"}:
                         guidance += "; use the client's history/edit/delete flow while the tester is running"
                     self.reporter.skip(stage_name, guidance)
+
+            process_status, process_details = self._session_process_health_details(observed)
+            if process_status == "PASS":
+                self.reporter.pass_("client-process-health", process_details)
+            elif process_status == "FAIL":
+                self.reporter.fail("client-process-health", process_details)
+                saw_fail = True
 
             details = "Observed stages:\n" + "\n".join(f"- {item}" for item in observed) if observed else "No client activity observed."
             if saw_fail:
@@ -783,6 +830,7 @@ class BigBlackBoxTester:
                 break
             except socket.timeout:
                 break
+            session_state["last_activity_time"] = time.time()
 
             self._record_version_stage(stage_results, msg.version)
             if msg.version not in {PROTOCOL_VERSION, RFC_PROTOCOL_VERSION}:
@@ -1022,6 +1070,10 @@ class BigBlackBoxTester:
                         f"channel-read request body_len {msg.body_len} did not match advertised user count={advertised_user_count}",
                     )
                 session_state["selected_channel_id"] = channel_id
+                # Once the client has joined a channel, keep the chat socket
+                # open for the full session timeout so interactive clients do
+                # not get dropped while the user pauses before sending.
+                conn.settimeout(self.cfg.timeout)
                 response_body = session_auth[:32] + channel_name + bytes([channel_id, 1, RFC_CHAT_USER_ID])
                 send_typed_message(conn, 0x23, body=response_body, version=msg.version)
                 observed.append(f"channel-join id={channel_id}")
@@ -1349,6 +1401,13 @@ class BigBlackBoxTester:
                     if stage_name in {"client-message-edit", "client-message-delete", "client-messages-read"}:
                         guidance += "; trigger your client's history/edit/delete controls while the tester is running"
                     self.reporter.skip(stage_name, guidance)
+
+            process_status, process_details = self._session_process_health_details(observed)
+            if process_status == "PASS":
+                self.reporter.pass_("client-process-health", process_details)
+            elif process_status == "FAIL":
+                self.reporter.fail("client-process-health", process_details)
+                saw_fail = True
 
             details = "Observed stages:\n" + "\n".join(f"- {item}" for item in observed) if observed else "No client activity observed after connect."
             if saw_fail:
@@ -2070,12 +2129,47 @@ class BigBlackBoxTester:
             return
         rc = self.launch_handle.poll()
         if rc is None:
-            self.reporter.pass_(case_name, details + "; launched process is still running")
+            self.reporter.pass_(case_name, details + "; launched process is still running; handled cleanly: n/a")
         else:
+            exit_reason = self._describe_process_exit(rc)
             if self._is_clean_process_exit(rc):
-                self.reporter.pass_(case_name, details + f"; launched process exited cleanly rc={rc}")
+                self.reporter.pass_(case_name, details + f"; launched process exited on its own ({exit_reason}); handled cleanly: yes")
             else:
-                self.reporter.fail(case_name, details + f"; launched process exited abnormally rc={rc}")
+                self.reporter.fail(case_name, details + f"; launched process exited on its own ({exit_reason}); handled cleanly: no")
+
+    def _session_process_health_details(self, observed: list[str]) -> tuple[Optional[str], str]:
+        if not self.launch_handle:
+            return None, ""
+        rc = self.launch_handle.poll()
+        if rc is None:
+            last_activity = observed[-1] if observed else "before any protocol activity"
+            return (
+                "PASS",
+                f"no launched-client crash was observed; tester session ended after inactivity timeout following {last_activity}; handled cleanly: yes",
+            )
+        last_activity = observed[-1] if observed else "before any protocol activity"
+        exit_reason = self._describe_process_exit(rc)
+        if self._is_clean_process_exit(rc):
+            return (
+                "PASS",
+                f"launched client exited during the session after {last_activity}; likely reason: {exit_reason}; handled cleanly: yes",
+            )
+        return (
+            "FAIL",
+            f"launched client exited during the session after {last_activity}; likely reason: {exit_reason}; handled cleanly: no",
+        )
+
+    @staticmethod
+    def _describe_process_exit(rc: int) -> str:
+        if rc < 0:
+            return f"terminated by signal {-rc}"
+        if os.name == "nt" and rc >= 0xC0000000:
+            return f"Windows exception code 0x{rc:08X} (likely crash or unhandled exception)"
+        if 128 <= rc <= 192:
+            return f"signal-style exit status {rc} (likely terminated by signal {rc - 128})"
+        if rc == 0:
+            return "exit code 0"
+        return f"exit code {rc}"
 
     @staticmethod
     def _is_clean_process_exit(rc: int) -> bool:
