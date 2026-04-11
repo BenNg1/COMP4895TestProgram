@@ -177,6 +177,13 @@ class BigBlackBoxTester:
             elif self.cfg.target == "client":
                 if self.cfg.suite in {"basic", "all"}:
                     cases.extend(["client-chat-session"])
+                if self.cfg.suite in {"abuse", "all"}:
+                    if self.cfg.launch:
+                        cases.extend(["client-bad-version-response", "client-oversized-response", "client-truncated-response"])
+                    else:
+                        self.reporter.skip("client-bad-version-response", "not run without --launch because this destructive case needs a fresh client reconnect")
+                        self.reporter.skip("client-oversized-response", "not run without --launch because this destructive case needs a fresh client reconnect")
+                        self.reporter.skip("client-truncated-response", "not run without --launch because this destructive case needs a fresh client reconnect")
             else:
                 if self.cfg.suite in {"basic", "all"}:
                     cases.extend(["server-register", "server-activation-ack"])
@@ -376,11 +383,14 @@ class BigBlackBoxTester:
 
     def _run_fake_manager_client_case(self, server_sock: socket.socket, case_name: str) -> bool:
         try:
+            if case_name in {"client-bad-version-response", "client-oversized-response", "client-truncated-response"}:
+                return self._run_fake_client_abuse_case(server_sock, case_name)
             if case_name != "client-chat-session":
                 raise ValueError(f"unknown fake-manager client case {case_name}")
 
             observed: list[str] = []
             stage_results: dict[str, tuple[str, str]] = {}
+            session_state: dict[str, object] = {"messages": {}}
             deadline = time.time() + self.cfg.timeout
             while time.time() < deadline:
                 remaining = max(0.05, deadline - time.time())
@@ -389,11 +399,24 @@ class BigBlackBoxTester:
                     conn, addr = server_sock.accept()
                 except socket.timeout:
                     break
+                if "client-connect" not in stage_results:
+                    stage_results["client-connect"] = ("PASS", f"client connected from {addr[0]}:{addr[1]}")
+                else:
+                    observed.append(f"client reconnected from {addr[0]}:{addr[1]}")
+                    if "client-active-server-read-request" in stage_results:
+                        stage_results["client-reconnect-after-active-server"] = (
+                            "PASS",
+                            f"client reconnected from {addr[0]}:{addr[1]} after the active-server lookup",
+                        )
                 with closing(conn):
                     conn.settimeout(self.cfg.timeout)
-                    observed.extend(self._handle_client_chat_connection(conn, addr, stage_results))
+                    observed.extend(self._handle_client_chat_connection(conn, addr, stage_results, session_state))
 
             if not observed and not stage_results:
+                stage_results["client-connect"] = (
+                    "FAIL",
+                    f"timed out waiting for a manager-speaking client on {self.cfg.host}:{self.cfg.port}",
+                )
                 stage_results["client-discovery"] = (
                     "FAIL",
                     f"timed out waiting for a manager-speaking client on {self.cfg.host}:{self.cfg.port}",
@@ -405,13 +428,51 @@ class BigBlackBoxTester:
                     f"client connected but did not send a discovery request; observed: {', '.join(observed) or 'nothing'}",
                 )
 
+            if "client-active-server-read-request" in stage_results and "client-reconnect-after-active-server" not in stage_results:
+                if session_state.get("post_discovery_activity"):
+                    stage_results["client-reconnect-after-active-server"] = (
+                        "PASS",
+                        "client continued with post-discovery traffic on the same manager session",
+                    )
+                else:
+                    stage_results["client-reconnect-after-active-server"] = (
+                        "FAIL",
+                        "client did not continue after the active-server lookup",
+                    )
+
             ordered_stages = [
+                ("client-connect", True),
                 ("client-discovery", True),
+                ("client-active-server-read-request", False),
+                ("client-reconnect-after-active-server", False),
+                ("client-protocol-version", False),
+                ("client-header-padding-zero", False),
+                ("client-auth-consistent", False),
                 ("client-account-create", False),
+                ("client-user-create", False),
+                ("client-user-create-id-zero", False),
+                ("client-user-read", False),
                 ("client-login", False),
+                ("client-login-online-status", False),
                 ("client-channel-list", False),
+                ("client-channel-list-structure", False),
                 ("client-channel-join", False),
+                ("client-channel-read", False),
+                ("client-channel-read-structure", False),
+                ("client-message-send", False),
+                ("client-message-send-10000", False),
+                ("client-message-channel-consistent", False),
+                ("client-message-timestamp-monotonic", False),
+                ("client-message-edit", False),
+                ("client-message-delete", False),
+                ("client-message-receive", False),
+                ("client-message-receive-10000", False),
+                ("client-messages-read", False),
+                ("client-history-request-structure", False),
+                ("client-users-read", False),
+                ("client-users-read-request-structure", False),
                 ("client-logout", False),
+                ("client-logout-offline-status", False),
             ]
 
             saw_fail = False
@@ -429,7 +490,12 @@ class BigBlackBoxTester:
                     self.reporter.fail(stage_name, "required stage was not reached during the session")
                     saw_fail = True
                 else:
-                    self.reporter.skip(stage_name, "stage was not reached during the session")
+                    guidance = "stage was not reached during the session"
+                    if stage_name in {"client-message-send", "client-message-send-10000"}:
+                        guidance += "; keep the client open and send at least one normal message plus one 10000-character message"
+                    if stage_name in {"client-message-edit", "client-message-delete", "client-messages-read"}:
+                        guidance += "; use the client's history/edit/delete flow while the tester is running"
+                    self.reporter.skip(stage_name, guidance)
 
             details = "Observed stages:\n" + "\n".join(f"- {item}" for item in observed) if observed else "No client activity observed."
             if saw_fail:
@@ -437,6 +503,34 @@ class BigBlackBoxTester:
                 return False
             self.reporter.pass_(case_name, details)
             return True
+        except Exception as exc:
+            self.reporter.fail(case_name, str(exc))
+            return False
+
+    def _run_fake_client_abuse_case(self, server_sock: socket.socket, case_name: str) -> bool:
+        try:
+            conn, _addr = self._accept_case_connection(server_sock, case_name)
+            with closing(conn):
+                first = recv_message(conn, max_body=self.cfg.max_body)
+                response_type = first.msg_type | DIR_RESPONSE
+                if case_name == "client-bad-version-response":
+                    send_typed_message(conn, response_type, body=b"", version=0x12)
+                    time.sleep(0.5)
+                    self._report_launched_process_health(case_name, "sent bad-version response to client")
+                    return True
+                if case_name == "client-oversized-response":
+                    header = struct.pack("!BBBBI", first.version, response_type, 0, 0, self.cfg.oversize_len)
+                    send_raw(conn, header, slow_send_delay=self.cfg.slow_send_delay)
+                    time.sleep(0.5)
+                    self._report_launched_process_health(case_name, f"sent oversized response length={self.cfg.oversize_len}")
+                    return True
+                if case_name == "client-truncated-response":
+                    send_raw(conn, struct.pack("!BBBB", first.version, response_type, 0, 0), slow_send_delay=self.cfg.slow_send_delay)
+                    conn.shutdown(socket.SHUT_RDWR)
+                    time.sleep(0.5)
+                    self._report_launched_process_health(case_name, "sent truncated response and closed")
+                    return True
+                raise ValueError(f"unknown fake-client abuse case {case_name}")
         except Exception as exc:
             self.reporter.fail(case_name, str(exc))
             return False
@@ -674,9 +768,13 @@ class BigBlackBoxTester:
         conn: socket.socket,
         addr: tuple[str, int],
         stage_results: dict[str, tuple[str, str]],
+        session_state: dict[str, object],
     ) -> list[str]:
         observed: list[str] = []
         discovery_ip_be = peer_ip_be(conn, fallback=self.cfg.host if self.cfg.host != "0.0.0.0" else "127.0.0.1")
+        session_auth = self._null_padded("tester", 16) + self._null_padded("password", 16)
+        channel_id = RFC_CHAT_CHANNEL_ID
+        channel_name = self._null_padded(RFC_CHAT_CHANNEL_NAME, 16)
 
         while True:
             try:
@@ -686,8 +784,12 @@ class BigBlackBoxTester:
             except socket.timeout:
                 break
 
-            if msg.version != PROTOCOL_VERSION:
+            self._record_version_stage(stage_results, msg.version)
+            if msg.version not in {PROTOCOL_VERSION, RFC_PROTOCOL_VERSION}:
                 raise AssertionError(f"client sent unsupported version 0x{msg.version:02x} from {addr[0]}:{addr[1]}")
+            self._observe_zero_padding(stage_results, msg)
+            if session_state.get("saw_discovery") and msg.msg_type != 0x0A:
+                session_state["post_discovery_activity"] = True
 
             if msg.msg_type == 0x0A:
                 if msg.body_len in {0, BODY_IP_ID_LEN}:
@@ -697,6 +799,12 @@ class BigBlackBoxTester:
                         "PASS",
                         f"discovery from {addr[0]}:{addr[1]} -> {be_to_ipv4(discovery_ip_be)} id=1",
                     )
+                    self._record_client_stage(
+                        stage_results,
+                        "client-active-server-read-request",
+                        "PASS",
+                        f"active-server lookup from {addr[0]}:{addr[1]} -> {be_to_ipv4(discovery_ip_be)} id=1",
+                    )
                 else:
                     self._record_client_stage(
                         stage_results,
@@ -704,6 +812,13 @@ class BigBlackBoxTester:
                         "FAIL",
                         f"expected discovery request body_len 0 or 5, got {msg.body_len}",
                     )
+                    self._record_client_stage(
+                        stage_results,
+                        "client-active-server-read-request",
+                        "FAIL",
+                        f"expected active-server lookup body_len 0 or 5, got {msg.body_len}",
+                    )
+                session_state["saw_discovery"] = True
                 send_message(conn, RES_ACTIVATED_SERVER, ACTION_READ, DIR_RESPONSE, body=build_ip_id_body(discovery_ip_be, 1), version=msg.version)
                 observed.append(f"discovery from {addr[0]}:{addr[1]} -> {be_to_ipv4(discovery_ip_be)} id=1")
                 continue
@@ -724,8 +839,52 @@ class BigBlackBoxTester:
                         "FAIL",
                         f"account-create username={username!r}; expected body_len 33, got {msg.body_len}",
                     )
-                send_typed_message(conn, 0x11, body=b"", version=msg.version)
+                session_auth = msg.body[:32].ljust(32, b"\x00") if len(msg.body) >= 32 else session_auth
+                self._observe_auth_consistency(stage_results, session_state, session_auth)
+                requested_user_id = msg.body[32] if len(msg.body) >= 33 else None
+                self._record_client_stage(
+                    stage_results,
+                    "client-user-create",
+                    "PASS" if msg.body_len == 0x21 else "FAIL",
+                    f"user-create username={username!r}" if msg.body_len == 0x21 else f"user-create username={username!r}; expected body_len 33, got {msg.body_len}",
+                )
+                if requested_user_id == 0:
+                    self._record_client_stage(stage_results, "client-user-create-id-zero", "PASS", "user-create request left UserId at zero as expected")
+                else:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-user-create-id-zero",
+                        "FAIL",
+                        f"user-create request should send UserId 0, got {requested_user_id}",
+                    )
+                session_state["username"] = username or self._decode_username_from_auth(session_auth)
+                send_typed_message(conn, 0x11, body=session_auth[:32] + bytes([RFC_CHAT_USER_ID]), version=msg.version)
                 observed.append(f"account-create username={username!r}")
+                continue
+
+            if msg.msg_type == RFC_USER_READ_REQUEST:
+                if len(msg.body) >= 32:
+                    session_auth = msg.body[:32].ljust(32, b"\x00")
+                    self._observe_auth_consistency(stage_results, session_state, session_auth)
+                target_user_id = msg.body[48] if len(msg.body) >= 49 else RFC_CHAT_USER_ID
+                if msg.body_len == 49:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-user-read",
+                        "PASS",
+                        f"user-read requested id={target_user_id}",
+                    )
+                else:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-user-read",
+                        "FAIL",
+                        f"user-read expected body_len 49, got {msg.body_len}",
+                    )
+                username = str(session_state.get("username") or self._decode_username_from_auth(session_auth) or "tester")
+                response_body = session_auth[:32] + self._null_padded(username, 16) + bytes([target_user_id])
+                send_typed_message(conn, RFC_USER_READ_RESPONSE, body=response_body, version=msg.version)
+                observed.append(f"user-read id={target_user_id} username={username!r}")
                 continue
 
             if msg.msg_type == 0x14:
@@ -746,7 +905,33 @@ class BigBlackBoxTester:
                         "FAIL",
                         f"{action} username={username!r}; expected body_len 37, got {msg.body_len}",
                     )
-                send_typed_message(conn, 0x15, body=b"", version=msg.version)
+                if len(msg.body) >= 32:
+                    session_auth = msg.body[:32].ljust(32, b"\x00")
+                    self._observe_auth_consistency(stage_results, session_state, session_auth)
+                session_state["username"] = username or self._decode_username_from_auth(session_auth)
+                ip_body = msg.body[32:36] if len(msg.body) >= 36 else b"\x00\x00\x00\x00"
+                user_status = msg.body[36] if len(msg.body) >= 37 else None
+                if action == "login":
+                    if user_status == 1:
+                        self._record_client_stage(stage_results, "client-login-online-status", "PASS", f"login used Online status with IPv4 {socket.inet_ntoa(ip_body)}")
+                    else:
+                        self._record_client_stage(
+                            stage_results,
+                            "client-login-online-status",
+                            "FAIL",
+                            f"login should use Online status 1, got {user_status}",
+                        )
+                else:
+                    if user_status == 0:
+                        self._record_client_stage(stage_results, "client-logout-offline-status", "PASS", f"logout used Offline status with IPv4 {socket.inet_ntoa(ip_body)}")
+                    else:
+                        self._record_client_stage(
+                            stage_results,
+                            "client-logout-offline-status",
+                            "FAIL",
+                            f"logout should use Offline status 0, got {user_status}",
+                        )
+                send_typed_message(conn, 0x15, body=msg.body[:37].ljust(37, b"\x00"), version=msg.version)
                 observed.append(f"{action} username={username!r}")
                 continue
 
@@ -756,7 +941,7 @@ class BigBlackBoxTester:
                         stage_results,
                         "client-channel-list",
                         "PASS",
-                        "channel-list -> 0 channels",
+                        "channel-list -> [1]",
                     )
                 else:
                     self._record_client_stage(
@@ -765,9 +950,28 @@ class BigBlackBoxTester:
                         "FAIL",
                         f"expected channel-list body_len 33, got {msg.body_len}",
                     )
-                # Empty channel list: 32 auth bytes + count byte 0.
-                send_typed_message(conn, 0x2B, body=bytes(0x21), version=msg.version)
-                observed.append("channel-list -> 0 channels")
+                if len(msg.body) >= 32:
+                    session_auth = msg.body[:32].ljust(32, b"\x00")
+                    self._observe_auth_consistency(stage_results, session_state, session_auth)
+                channel_count = msg.body[32] if len(msg.body) >= 33 else 0
+                expected_len = 33 + channel_count
+                if msg.body_len == expected_len:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-channel-list-structure",
+                        "PASS",
+                        f"channel-list request body_len matched advertised count={channel_count}",
+                    )
+                else:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-channel-list-structure",
+                        "FAIL",
+                        f"channel-list request body_len {msg.body_len} did not match advertised count={channel_count}",
+                    )
+                response_body = session_auth[:32] + bytes([1, channel_id])
+                send_typed_message(conn, 0x2B, body=response_body, version=msg.version)
+                observed.append("channel-list -> [1]")
                 continue
 
             if msg.msg_type == 0x22:
@@ -779,6 +983,12 @@ class BigBlackBoxTester:
                         "PASS",
                         f"channel-join id={channel_id}",
                     )
+                    self._record_client_stage(
+                        stage_results,
+                        "client-channel-read",
+                        "PASS",
+                        f"channel-read id={channel_id}",
+                    )
                 else:
                     self._record_client_stage(
                         stage_results,
@@ -786,8 +996,259 @@ class BigBlackBoxTester:
                         "FAIL",
                         f"channel-join id={channel_id}; expected body_len 50, got {msg.body_len}",
                     )
-                send_typed_message(conn, 0x23, body=b"", version=msg.version)
+                    self._record_client_stage(
+                        stage_results,
+                        "client-channel-read",
+                        "FAIL",
+                        f"channel-read id={channel_id}; expected body_len 50, got {msg.body_len}",
+                    )
+                if len(msg.body) >= 32:
+                    session_auth = msg.body[:32].ljust(32, b"\x00")
+                    self._observe_auth_consistency(stage_results, session_state, session_auth)
+                advertised_user_count = msg.body[49] if len(msg.body) >= 50 else 0
+                expected_len = 50 + advertised_user_count
+                if msg.body_len == expected_len:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-channel-read-structure",
+                        "PASS",
+                        f"channel-read request body_len matched advertised user count={advertised_user_count}",
+                    )
+                else:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-channel-read-structure",
+                        "FAIL",
+                        f"channel-read request body_len {msg.body_len} did not match advertised user count={advertised_user_count}",
+                    )
+                session_state["selected_channel_id"] = channel_id
+                response_body = session_auth[:32] + channel_name + bytes([channel_id, 1, RFC_CHAT_USER_ID])
+                send_typed_message(conn, 0x23, body=response_body, version=msg.version)
                 observed.append(f"channel-join id={channel_id}")
+                continue
+
+            if msg.msg_type == RFC_MESSAGE_CREATE_REQUEST:
+                try:
+                    session_auth, timestamp_ms, message_channel_id, payload = self._parse_message_write_body(msg.body)
+                except ProtocolError as exc:
+                    self._record_client_stage(stage_results, "client-message-send", "FAIL", str(exc))
+                    send_typed_message(conn, RFC_MESSAGE_CREATE_RESPONSE, status=0x42, body=b"", version=msg.version)
+                    observed.append(f"message-create invalid-size: {exc}")
+                    continue
+                self._observe_auth_consistency(stage_results, session_state, session_auth)
+                self._observe_channel_consistency(stage_results, session_state, message_channel_id, "message-create")
+                self._observe_message_timestamp(stage_results, session_state, timestamp_ms)
+                preview = self._preview_text(payload)
+                self._record_client_stage(
+                    stage_results,
+                    "client-message-send",
+                    "PASS",
+                    f"message-create channel={message_channel_id} len={len(payload)} preview={preview!r}",
+                )
+                if len(payload) >= RFC_LONG_MESSAGE_LEN:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-message-send-10000",
+                        "PASS",
+                        f"client sent a long message of {len(payload)} byte(s) to channel {message_channel_id}",
+                    )
+                self._store_message(
+                    session_state,
+                    timestamp_ms=timestamp_ms,
+                    channel_id=message_channel_id,
+                    sender_id=RFC_CHAT_USER_ID,
+                    payload=payload,
+                )
+                send_typed_message(conn, RFC_MESSAGE_CREATE_RESPONSE, body=msg.body, version=msg.version)
+                echo_body = self._build_message_read_body(session_auth, timestamp_ms, message_channel_id, RFC_CHAT_USER_ID, payload)
+                send_typed_message(conn, RFC_MESSAGE_READ_RESPONSE, body=echo_body, version=msg.version)
+                receive_stage = "client-message-receive-10000" if len(payload) >= RFC_LONG_MESSAGE_LEN else "client-message-receive"
+                size_label = f"{len(payload)} byte(s)"
+                if self._client_disconnected(conn):
+                    self._record_client_stage(
+                        stage_results,
+                        receive_stage,
+                        "FAIL",
+                        f"client disconnected immediately after fake-manager echoed a {size_label} Message/Read response",
+                    )
+                    observed.append(f"echoed Message/Read len={len(payload)} -> disconnect")
+                    continue
+                self._record_client_stage(
+                    stage_results,
+                    receive_stage,
+                    "PASS",
+                    f"client stayed connected after fake-manager echoed a {size_label} Message/Read response",
+                )
+                observed.append(f"message-create channel={message_channel_id} len={len(payload)}")
+                continue
+
+            if msg.msg_type == RFC_MESSAGE_UPDATE_REQUEST:
+                try:
+                    session_auth, timestamp_ms, message_channel_id, payload = self._parse_message_write_body(msg.body)
+                except ProtocolError as exc:
+                    self._record_client_stage(stage_results, "client-message-edit", "FAIL", str(exc))
+                    send_typed_message(conn, RFC_MESSAGE_UPDATE_RESPONSE, status=0x42, body=b"", version=msg.version)
+                    observed.append(f"message-update invalid-size: {exc}")
+                    continue
+                self._observe_auth_consistency(stage_results, session_state, session_auth)
+                self._observe_channel_consistency(stage_results, session_state, message_channel_id, "message-update")
+                if not self._update_message(
+                    session_state,
+                    timestamp_ms=timestamp_ms,
+                    channel_id=message_channel_id,
+                    sender_id=RFC_CHAT_USER_ID,
+                    payload=payload,
+                ):
+                    self._store_message(
+                        session_state,
+                        timestamp_ms=timestamp_ms,
+                        channel_id=message_channel_id,
+                        sender_id=RFC_CHAT_USER_ID,
+                        payload=payload,
+                    )
+                    detail = f"message-update observed for untracked timestamp={timestamp_ms} channel={message_channel_id}"
+                    observed.append(f"message-update untracked timestamp={timestamp_ms} channel={message_channel_id}")
+                else:
+                    detail = f"message-update channel={message_channel_id} len={len(payload)} preview={self._preview_text(payload)!r}"
+                    observed.append(f"message-update channel={message_channel_id} len={len(payload)}")
+                self._record_client_stage(stage_results, "client-message-edit", "PASS", detail)
+                send_typed_message(conn, RFC_MESSAGE_UPDATE_RESPONSE, body=msg.body, version=msg.version)
+                continue
+
+            if msg.msg_type == RFC_MESSAGE_DELETE_REQUEST:
+                if len(msg.body) >= 32:
+                    session_auth = msg.body[:32].ljust(32, b"\x00")
+                    self._observe_auth_consistency(stage_results, session_state, session_auth)
+                if len(msg.body) < 41:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-message-delete",
+                        "FAIL",
+                        f"message-delete expected at least 41 bytes, got {msg.body_len}",
+                    )
+                    send_typed_message(conn, RFC_MESSAGE_DELETE_RESPONSE, status=0x42, body=b"", version=msg.version)
+                    observed.append("message-delete malformed-short")
+                    continue
+                timestamp_ms = struct.unpack("!Q", msg.body[32:40])[0]
+                message_channel_id = msg.body[40]
+                self._observe_channel_consistency(stage_results, session_state, message_channel_id, "message-delete")
+                removed = self._delete_message(
+                    session_state,
+                    timestamp_ms=timestamp_ms,
+                    channel_id=message_channel_id,
+                    sender_id=RFC_CHAT_USER_ID,
+                )
+                if removed:
+                    detail = f"message-delete channel={message_channel_id} timestamp={timestamp_ms}"
+                    observed.append(f"message-delete channel={message_channel_id} timestamp={timestamp_ms}")
+                else:
+                    detail = f"message-delete observed for untracked timestamp={timestamp_ms} channel={message_channel_id}"
+                    observed.append(f"message-delete untracked timestamp={timestamp_ms} channel={message_channel_id}")
+                self._record_client_stage(stage_results, "client-message-delete", "PASS", detail)
+                send_typed_message(conn, RFC_MESSAGE_DELETE_RESPONSE, body=msg.body[:41], version=msg.version)
+                continue
+
+            if msg.msg_type == RFC_MESSAGE_READ_REQUEST:
+                if len(msg.body) >= 32:
+                    session_auth = msg.body[:32].ljust(32, b"\x00")
+                    self._observe_auth_consistency(stage_results, session_state, session_auth)
+                payload = b"history message"
+                timestamp_ms = int(time.time() * 1000)
+                response_body = self._build_message_read_body(session_auth, timestamp_ms, channel_id, RFC_CHAT_USER_ID, payload)
+                if msg.body_len >= 44:
+                    self._record_client_stage(stage_results, "client-message-receive", "PASS", "client requested Message/Read data")
+                    send_typed_message(conn, RFC_MESSAGE_READ_RESPONSE, body=response_body, version=msg.version)
+                    observed.append("message-read request")
+                else:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-message-receive",
+                        "FAIL",
+                        f"message-read expected at least 44 bytes, got {msg.body_len}",
+                    )
+                continue
+
+            if msg.msg_type == RFC_MESSAGES_READ_REQUEST:
+                if len(msg.body) >= 32:
+                    session_auth = msg.body[:32].ljust(32, b"\x00")
+                    self._observe_auth_consistency(stage_results, session_state, session_auth)
+                if len(msg.body) >= 45:
+                    start_timestamp_ms = struct.unpack("!Q", msg.body[32:40])[0]
+                    result_limit = struct.unpack("!H", msg.body[40:42])[0]
+                    request_result_len = struct.unpack("!H", msg.body[42:44])[0]
+                    requested_channel_id = msg.body[44]
+                    reserved = msg.body[45:48] if len(msg.body) >= 48 else b""
+                else:
+                    start_timestamp_ms = 0
+                    result_limit = 0
+                    requested_channel_id = channel_id
+                    request_result_len = 0
+                    reserved = b""
+                if request_result_len == 0 and reserved in {b"", b"\x00\x00\x00"}:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-history-request-structure",
+                        "PASS",
+                        f"history request used ResultLen=0 and zero reserved bytes for channel={requested_channel_id}",
+                    )
+                else:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-history-request-structure",
+                        "FAIL",
+                        f"history request expected ResultLen=0 and reserved bytes 000000, got ResultLen={request_result_len} reserved={reserved.hex()}",
+                    )
+                self._observe_channel_consistency(stage_results, session_state, requested_channel_id, "messages-history")
+                entries = self._history_entries(
+                    session_state,
+                    start_timestamp_ms=start_timestamp_ms,
+                    channel_id=requested_channel_id,
+                    result_limit=result_limit,
+                )
+                response_body = (
+                    session_auth[:32]
+                    + struct.pack("!QHH", start_timestamp_ms, result_limit, len(entries))
+                    + bytes([requested_channel_id])
+                    + b"\x00\x00\x00"
+                    + b"".join(struct.pack("!Q", timestamp_ms) for timestamp_ms, _sender_id in entries)
+                    + bytes(sender_id for _timestamp_ms, sender_id in entries)
+                )
+                self._record_client_stage(
+                    stage_results,
+                    "client-messages-read",
+                    "PASS",
+                    f"messages-history requested channel={requested_channel_id} returned={len(entries)}",
+                )
+                send_typed_message(conn, RFC_MESSAGES_READ_RESPONSE, body=response_body, version=msg.version)
+                observed.append(f"messages-history channel={requested_channel_id} returned={len(entries)}")
+                continue
+
+            if msg.msg_type == RFC_USERS_READ_REQUEST:
+                if len(msg.body) >= 32:
+                    session_auth = msg.body[:32].ljust(32, b"\x00")
+                    self._observe_auth_consistency(stage_results, session_state, session_auth)
+                requested_channel_id = msg.body[34] if len(msg.body) >= 35 else channel_id
+                result_len = msg.body[33] if len(msg.body) >= 34 else 0
+                flag = msg.body[35:36] if len(msg.body) >= 36 else b"\x00"
+                response_body = session_auth[:32] + b"\x01\x01" + bytes([requested_channel_id]) + flag + bytes([RFC_CHAT_USER_ID])
+                self._record_client_stage(stage_results, "client-users-read", "PASS", "users-read requested")
+                if result_len == 0:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-users-read-request-structure",
+                        "PASS",
+                        f"users-read request used ResultLen=0 for channel={requested_channel_id}",
+                    )
+                else:
+                    self._record_client_stage(
+                        stage_results,
+                        "client-users-read-request-structure",
+                        "FAIL",
+                        f"users-read request should use ResultLen=0, got {result_len}",
+                    )
+                self._observe_channel_consistency(stage_results, session_state, requested_channel_id, "users-read")
+                send_typed_message(conn, RFC_USERS_READ_RESPONSE, body=response_body, version=msg.version)
+                observed.append(f"users-read channel={requested_channel_id}")
                 continue
 
             send_typed_message(conn, msg.msg_type | 0x01, body=b"", version=msg.version)

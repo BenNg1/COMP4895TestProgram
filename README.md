@@ -92,8 +92,9 @@ python -m COMP4895TestProgram --mode fake-manager --target client --host 0.0.0.0
 ./client-mark -m 192.168.1.149 -p 9100
 ```
 
-The built-in `client-chat-session` case accepts the manager discovery request, then handles the follow-up account creation, login, and empty channel-list flow on the same port so `client-mark` can stay connected long enough for integration testing.
-The report now breaks that session into stage-level results such as `client-discovery`, `client-account-create`, `client-login`, and `client-channel-list`.
+The built-in `client-chat-session` case accepts the manager discovery request, then handles the follow-up account creation, user lookup, login, channel list, channel join, and message-oriented flows on the same port so manager-speaking clients can be exercised more deeply.
+The report now breaks that session into stage-level results that closely mirror the `fake-server` client report, including `client-connect`, `client-active-server-read-request`, `client-header-padding-zero`, `client-auth-consistent`, `client-user-create`, `client-user-read`, `client-login`, `client-channel-list`, `client-channel-read`, `client-message-send`, `client-message-edit`, `client-message-delete`, `client-messages-read`, and `client-users-read`.
+If you use `--suite all --launch ...`, the fake manager also runs the same malformed-response client robustness checks: `client-bad-version-response`, `client-oversized-response`, and `client-truncated-response`.
 
 ### Test a client binary against a fake server
 
