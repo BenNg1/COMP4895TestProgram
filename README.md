@@ -1,183 +1,57 @@
 # BIG Black-Box Protocol Tester
 
-A Python harness for black-box testing binaries in your BIG project.
+A Python integration tester for BIG clients, servers, and managers.
 
-It supports four roles:
+This project is easiest to use if you think about it in two simple paths:
 
-- `fake-manager`: pretend to be the server manager and test a **server** binary
-- `fake-server`: pretend to be a server and test a **client** binary
-- `fake-client`: pretend to be one or more clients and test a **server** binary
-- `real-manager`: talk to the **real server manager** with fake peers and verify manager behavior
+- if you are testing a client, run a fake peer against the client
+- if you are testing a server, run both the manager-side tests and the client/chat-side tests
 
-This package is built around the server-manager wire format in your uploaded project and the chat/client flows in your RFC:
+The tester supports:
 
-- BIG version `0.2` (`0x02`)
-- RFC BIG version `0.3` (`0x03`)
-- 8-byte header
-- big-endian body length
-- server registration / activation / active-server lookup / log forwarding
+- BIG `0.2` (`0x02`) manager/server behavior
+- RFC BIG `0.3` (`0x03`) chat/client behavior
+- Markdown, JSON, or text reports
+- Windows launching Linux binaries through `wsl.exe`
 
-For `fake-server`, the harness also supports RFC-style chat/client flows from your `0.3.rfc.txt`, including user, channel, message, history, and user-list message types.
+## First Time Setup
 
-## What this version can verify now
+- Use Python 3.10 or newer.
+- Run commands from the project parent directory, for example `d:\Code\BCIT\Comp4985`.
+- If your binary is a Linux ELF on Windows, launch it with `wsl.exe -- ...`.
+- Use `--report something.md` so each run leaves behind a readable report.
 
-### `fake-manager`
+## If You Are Testing A Client
 
-Built-in cases:
+There are two common client types:
 
-- `server-register`
-- `server-activation-ack`
-- `server-bad-version-response`
-- `server-oversized-response`
-- `server-truncated-response`
+- clients that connect to a chat server directly: use `fake-server`
+- clients that connect to a server manager first: use `fake-manager`
 
-When `--target client` is used, built-in cases:
+### Client To Fake Server
 
-- `client-chat-session`
+Use this when the client ultimately talks to a chat server, or does an activated-server lookup and then reconnects to a server.
 
-When `--target server` is used, the fake manager now accepts both legacy `0x02` registration/activation behavior and RFC `0x03` registration plus server-initiated activation / keep-alive behavior.
-
-### `fake-server`
-
-Built-in cases:
-
-- `client-chat-edge-session`
-- `client-active-server-read-request`
-- `client-connect-observe`
-- `client-bad-version-response`
-- `client-oversized-response`
-- `client-truncated-response`
-
-`client-chat-edge-session` is the default session-style client test. It supports the common client pattern where the binary first asks for an activated server, disconnects, and then reconnects to the returned fake server address on the same port. It records the stages it sees and checks message edge cases once the client starts chatting.
-
-Because the uploaded files define the **manager/server** side more clearly than the **client/server** message set, `fake-server` still supports scenario JSON files for custom client-facing protocol flows.
-
-### `fake-client`
-
-Built-in cases:
-
-- `server-chat-session`
-- `server-user-create-duplicate-reject`
-- `server-message-read-missing-reject`
-- `server-users-read-includes-peer`
-- `server-message-update-persists`
-- `server-edit-missing-reject`
-- `server-delete-missing-reject`
-- `server-long-message-handling`
-- `server-bad-version-request`
-- `server-invalid-size-request`
-- `server-truncated-request`
-
-`fake-client --target server` sends RFC chat requests with BIG version `0x03` by default, because the user/channel/message flows are the RFC-side protocol.
-
-### `real-manager`
-
-Built-in cases:
-
-- `manager-register-id0`
-- `manager-register-duplicate-id`
-- `manager-client-read-none`
-- `manager-activation-ack-roundtrip`
-- `manager-disconnect-cleanup`
-- `manager-oversized-body`
-- `manager-partial-header`
-- `manager-log-write` if `--manager-log-file` is supplied
-
-## Requirements
-
-- Python 3.10+
-- Standard library only
-
-## Usage
-
-### Test a server binary against a fake manager
-
-Manual launch:
+Generic CLI:
 
 ```bash
-python -m COMP4895TestProgram --mode fake-manager --target server --port 9000 --suite basic
-./server 127.0.0.1 9000
+python -m COMP4895TestProgram --mode fake-server --target client --host 0.0.0.0 --port 9100 --suite all --timeout 30 --report client-report.md --launch "<client launch command w/ path>"
 ```
 
-Auto-launch:
-
-```bash
-python -m COMP4895TestProgram --mode fake-manager --target server --port 9000 --suite all --launch "./server 127.0.0.1 9000"
-```
-
-The fake-manager suite is the manager-side integration layer. It verifies registration, activation acknowledgement, and manager-facing malformed-response robustness. Pair it with `fake-client --target server` when you also want automated chat/client-side verification of the same server.
-
-### Test a server binary against fake clients
-
-Auto-launch:
-
-```bash
-python -m COMP4895TestProgram --mode fake-client --target server --host 127.0.0.1 --port 9100 --suite all --launch "./server 127.0.0.1 9100" --report server-report.md
-```
-
-Manual launch:
-
-```bash
-python -m COMP4895TestProgram --mode fake-client --target server --host 127.0.0.1 --port 9100 --suite all --report server-report.md
-./server 127.0.0.1 9100
-```
-
-The built-in `server-chat-session` case opens two fake clients and automatically checks:
-
-- user creation and user lookup
-- login and logout
-- channel list and channel read
-- message create
-- self-echo and peer broadcast delivery
-- single-message readback
-- history retrieval
-- users-read
-- message edit
-- message delete
-- history after delete
-- handling of a `10000`-byte message
-
-Additional fake-client server cases automatically check:
-
-- duplicate username rejection with `AlreadyExists`
-- missing message read rejection with `NotFound`
-- users-read returning both logged-in chat participants
-- edited message bodies persisting through a follow-up `Message/Read`
-- editing a missing message with `NotFound`
-- deleting a missing message with `NotFound`
-- bad-version request handling
-- invalid-size request handling
-- truncated request handling
-
-The destructive malformed-request cases are safest with `--launch`, because the tester restarts the server for each case. Without `--launch`, those destructive cases are skipped.
-When a case simply times out waiting for the target to connect or reply, the report now marks it as `SKIP` instead of `FAIL`.
-
-### Test `client-mark` against a fake manager
-
-Manual launch:
-
-```bash
-python -m COMP4895TestProgram --mode fake-manager --target client --host 0.0.0.0 --port 9100 --suite basic --report client-mark-report.md
-./client-mark -m 192.168.1.149 -p 9100
-```
-
-The built-in `client-chat-session` case accepts the manager discovery request, then handles the follow-up account creation, user lookup, login, channel list, channel join, and message-oriented flows on the same port so manager-speaking clients can be exercised more deeply.
-The report now breaks that session into stage-level results that closely mirror the `fake-server` client report, including `client-connect`, `client-active-server-read-request`, `client-header-padding-zero`, `client-auth-consistent`, `client-user-create`, `client-user-read`, `client-login`, `client-channel-list`, `client-channel-read`, `client-message-send`, `client-message-edit`, `client-message-delete`, `client-messages-read`, and `client-users-read`.
-If you use `--suite all --launch ...`, the fake manager also runs the same malformed-response client robustness checks: `client-bad-version-response`, `client-oversized-response`, and `client-truncated-response`.
-When a launched client exits during a session, the report now includes `client-process-health` with the likely exit reason and whether the tester considers that exit handled cleanly.
-For manager-speaking clients that reconnect several times before reaching chat, the tester now refreshes its idle window after each reconnect so normal login/channel setup does not end the session before message-send testing begins. It also uses a shorter per-connection timeout during setup, then switches back to the full session timeout once the client joins a channel so interactive chat sessions do not get dropped right after join. The fake-manager runner can now keep handling helper lookups on fresh connections while an existing chat socket remains open, which matters for clients that resolve usernames or history immediately after receiving a message echo.
-
-### Test a client binary against a fake server
-
-Manual launch:
+Manual run:
 
 ```bash
 python -m COMP4895TestProgram --mode fake-server --target client --host 0.0.0.0 --port 9100 --suite all --timeout 30 --report client-report.md
-./client 127.0.0.1 9100
 ```
 
-The default `fake-server` path now runs `client-chat-edge-session`, which keeps the suite together across the client's initial activated-server lookup and its follow-up reconnect to the fake chat server.
-During that session the tester can score:
+What this runs:
+
+- `client-chat-edge-session`
+- `client-bad-version-response` if `--launch` is used
+- `client-oversized-response` if `--launch` is used
+- `client-truncated-response` if `--launch` is used
+
+What `client-chat-edge-session` checks:
 
 - connection and protocol version
 - legacy `ActivatedServer/Read` clients
@@ -200,155 +74,222 @@ During that session the tester can score:
 - whether the client stayed connected after the fake server echoed a normal message and a `10000`-byte message back
 - optional `Users/Read` requests
 
-If you want the report to enforce RFC version `0.3` exactly, add `--strict rfc`.
-If you want to exercise the send-side checks, keep the client open after it logs in and send at least one normal message plus one `10000`-character message while the tester is running. The receive-side echo checks are triggered from those sends, so the tester will not immediately inject a long message the moment the client connects.
-Use `--case client-connect-observe` when you only want to inspect the first client message without grading the full session flow.
+Important notes:
 
-Auto-launch:
+- To exercise message-send checks manually, keep the client open and send at least one normal message and one `10000`-character message.
+- If you use `--input-script`, the tester can replay stdin input in the background for line-oriented clients.
+- If a destructive abuse case cannot be run because the client was not freshly launched, it is reported as `SKIP`.
+- If a case simply times out, it is reported as `SKIP`, not `FAIL`.
 
-```bash
-python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --suite all --launch "./client 127.0.0.1 9100"
-```
+Example client commands:
 
-Auto-launch with backend input automation:
-
-```bash
-python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --suite all --timeout 30 --launch "./client 127.0.0.1 9100" --input-script examples/chat_client_input_script.json --report client-report.md
-```
-
-Destructive response-abuse cases such as bad-version, oversized, and truncated responses still require a fresh client launch between cases, so they are only auto-run when `--launch` is provided. Without `--launch`, those cases are reported as skipped instead of timing out waiting for a reconnect.
-When `--input-script` is provided, the tester replays scripted stdin input to each launched client process in the background. This turns line-oriented chat actions such as sending a normal message, sending a `10000`-character message, requesting history, editing or deleting messages, requesting lists, and logging out into fully automated steps.
-
-### Test the real server manager
-
-If the manager is already running on `127.0.0.1:9000`:
+Mark & Kiana:
 
 ```bash
-python -m COMP4895TestProgram --mode real-manager --port 9000 --suite basic
+python -m COMP4895TestProgram --mode fake-server --target client --host 0.0.0.0 --port 9100 --suite all --timeout 30 --report client-mark-report.md --launch "/d/Code/BCIT/Comp4985/markppleasegod -m 192.168.1.149 -p 9100"
 ```
 
-If you want the harness to launch it:
+Jago:
 
 ```bash
-python -m COMP4895TestProgram --mode real-manager --port 9000 --suite all --manager-cmd "./server-manager 9000"
+python -m COMP4895TestProgram --mode fake-server --target client --host 0.0.0.0 --port 9100 --suite all --timeout 30 --report jago-report.md --launch "d/Code/BCIT/Comp4985/client-jago 192.168.1.149 9100"
 ```
 
-If you want to verify log writing too:
+### Client To Fake Manager
+
+Use this when the client speaks to a manager first and expects discovery, account, login, and channel-management flows on that manager-facing connection.
+
+Generic CLI:
 
 ```bash
-python -m COMP4895TestProgram --mode real-manager --port 9000 --suite all --manager-cmd "./server-manager 9000" --manager-log-file ./servermanager.log
+python -m COMP4895TestProgram --mode fake-manager --target client --host 0.0.0.0 --port 42069 --suite all --timeout 60 --report client-report.md --launch "<client launch command w/ path>"
 ```
 
-## CLI arguments
+Manual run:
 
-- `--mode {fake-manager,fake-server,fake-client,real-manager}`
-- `--target {client,server,manager}`
-- `--host HOST` default `127.0.0.1`
-- `--port PORT`
-- `--suite {basic,abuse,all}`
-- `--case CASE`
-- `--timeout SECONDS` default `3.0`
+```bash
+python -m COMP4895TestProgram --mode fake-manager --target client --host 0.0.0.0 --port 42069 --suite all --timeout 60 --report client-report.md
+```
+
+What this runs:
+
+- `client-chat-session`
+- `client-bad-version-response` if `--launch` is used
+- `client-oversized-response` if `--launch` is used
+- `client-truncated-response` if `--launch` is used
+
+What `client-chat-session` checks:
+
+- `client-connect`
+- `client-active-server-read-request`
+- `client-header-padding-zero`
+- `client-auth-consistent`
+- `client-user-create`
+- `client-user-read`
+- `client-login`
+- `client-channel-list`
+- `client-channel-read`
+- `client-message-send`
+- `client-message-edit`
+- `client-message-delete`
+- `client-messages-read`
+- `client-users-read`
+- `client-process-health`
+
+Important notes:
+
+- This path is meant for manager-speaking clients such as Ryan/Dilin style clients.
+- The fake manager accepts both legacy `0x02` and RFC `0x03` style manager-side behavior where applicable.
+- If a launched client exits during the session, the report includes `client-process-health` with the likely reason and whether the exit looked handled cleanly.
+- If a case times out waiting for the client, it is reported as `SKIP`.
+
+Example client command:
+
+Ryan and Dilin:
+
+```bash
+python -m COMP4895TestProgram --mode fake-manager --target client --host 0.0.0.0 --port 42069 --suite all --timeout 60 --report ryan-report.md --launch "d/Code/BCIT/Comp4985/client-ryan-dillin-milestone3-final 192.168.1.149"
+```
+
+## If You Are Testing A Server
+
+For a server, you usually want both of these:
+
+1. manager-side tests with `fake-manager`
+2. client/chat-side tests with `fake-client`
+
+### Server To Fake Manager
+
+Use this to test whether the server registers correctly with the manager and handles manager-side edge cases.
+
+Generic CLI:
+
+```bash
+python -m COMP4895TestProgram --mode fake-manager --target server --host 0.0.0.0 --port 42069 --suite all --report server-manager-report.md --launch "<server launch command>"
+```
+
+What this runs:
+
+- `server-register`
+- `server-activation-ack`
+- `server-bad-version-response`
+- `server-oversized-response`
+- `server-truncated-response`
+
+What these cover:
+
+- registration with the manager
+- activation / keep-alive behavior
+- bad-version manager response handling
+- oversized response handling
+- truncated response handling
+
+Important notes:
+
+- This path now accepts both legacy `0x02` registration/activation behavior and RFC `0x03` registration plus server-initiated activation / keep-alive behavior.
+- If a case times out waiting for the server to connect or continue, it is reported as `SKIP`.
+- Some server logs like `Error reading from server manager ...` can be expected during destructive cases because the tester intentionally closes or corrupts the manager socket.
+
+### Server To Fake Clients
+
+Use this to test the real chat behavior of the server from the client side.
+
+Generic CLI:
+
+```bash
+python -m COMP4895TestProgram --mode fake-client --target server --host 127.0.0.1 --port 9100 --suite all --report server-client-report.md --launch "<server launch command w/path>"
+```
+
+What this runs:
+
+- `server-chat-session`
+- `server-user-create-duplicate-reject`
+- `server-message-read-missing-reject`
+- `server-users-read-includes-peer`
+- `server-message-update-persists`
+- `server-edit-missing-reject`
+- `server-delete-missing-reject`
+- `server-long-message-handling`
+- `server-bad-version-request`
+- `server-invalid-size-request`
+- `server-truncated-request`
+
+What `server-chat-session` checks:
+
+- user creation and user lookup
+- login and logout
+- channel list and channel read
+- message create
+- self-echo and peer broadcast delivery
+- single-message readback
+- history retrieval
+- users-read
+- message edit
+- message delete
+- history after delete
+- handling of a `10000`-byte message
+
+What the additional fake-client cases check:
+
+- duplicate username rejection with `AlreadyExists`
+- missing message read rejection with `NotFound`
+- users-read returning both logged-in chat participants
+- edited message bodies persisting through a follow-up `Message/Read`
+- editing a missing message with `NotFound`
+- deleting a missing message with `NotFound`
+- bad-version request handling
+- invalid-size request handling
+- truncated request handling
+
+Important notes:
+
+- `fake-client --target server` sends RFC chat requests with BIG version `0x03` by default.
+- If a server requires a manager before it starts listening, make sure its manager dependency is satisfied before expecting `fake-client` coverage to work.
+- If a case times out waiting for the server to connect or respond, it is reported as `SKIP`.
+
+Example server commands:
+
+Tommy:
+
+```bash
+python -m COMP4895TestProgram --mode fake-manager --target server --host 0.0.0.0 --port 42069 --suite all --report tommy-manager-report.md --launch "d/Code/BCIT/Comp4985/server-TommyV3 9100 192.168.1.149 42069"
+```
+
+```bash
+python -m COMP4895TestProgram --mode fake-client --target server --host 127.0.0.1 --port 9100 --suite all --report tommy-client-report.md --launch "d/Code/BCIT/Comp4985/server-TommyV3 9100 192.168.1.149 42069"
+```
+
+## Reports
+
+Use `--report` to write a report as:
+
+- `.md` or `.markdown`
+- `.json`
+- `.txt`
+
+How to read the results:
+
+- `PASS`: the test ran and the behavior matched what the tester expected
+- `FAIL`: the test ran and the behavior was wrong or unsafe
+- `SKIP`: the test was not exercised, could not be run safely, or timed out before there was enough evidence to grade it
+
+## Useful Flags
+
 - `--launch CMD`
-- `--input-script FILE`
-- `--manager-cmd CMD`
-- `--cwd PATH`
-- `--strict {impl,rfc}`
-- `--verbose`
+  Launch the target automatically.
 - `--report FILE`
-  Supports `.txt`, `.json`, `.md`, and `.markdown`
-- `--keep-going` continue running all tests after failures
-- `--fail-fast` stop at the first failure
-- `--max-body N` default `1048576`
-- `--oversize-len N` default `1000000`
-- `--slow-send-delay SEC`
-- `--fuzz-count N`
-- `--manager-log-file PATH`
-- `--scenario FILE`
-
-## Scenario JSON
-
-Use `--scenario` when you want custom scripted client/server flows.
-
-Example fake server:
-
-```bash
-python -m COMP4895TestProgram --mode fake-server --target client --port 9100 --scenario examples/fake_server_scenario.json
-```
-
-Example fake manager:
-
-```bash
-python -m COMP4895TestProgram --mode fake-manager --target server --port 9000 --scenario examples/fake_manager_scenario.json
-```
-
-Supported scenario steps:
-
-- `expect_message`
-- `send_message`
-- `send_raw_hex`
-- `sleep`
-- `close`
-
-`expect_message` can also verify `body_hex` and `body_utf8` for more specific client/server checks.
-
-### Example step format
-
-```json
-{
-  "action": "expect_message",
-  "version": 2,
-  "resource": 0,
-  "action_code": 0,
-  "direction": 0,
-  "body_len": 5
-}
-```
-
-## Input Script Format
-
-Use `--input-script` with `--launch` when you want the tester to drive a launched client in the background.
-
-Supported formats:
-
-- Plain text: each line is sent to the client stdin as-is
-- JSON: either a top-level array of steps or an object with `"steps": [...]`
-
-Supported JSON step shapes:
-
-- `"hello"` sends `hello\n`
-- `{ "sleep": 1.5 }` waits before the next action
-- `{ "text": "hello" }` sends `hello\n`
-- `{ "text": "x", "repeat": 10000 }` sends a `10000`-character line
-- `{ "text": "/logout", "delay_before": 0.5 }` waits and then sends a line
-- `{ "hex": "1b5b41" }` sends raw bytes
-
-Example:
-
-```json
-{
-  "steps": [
-    { "sleep": 2.0 },
-    { "text": "hello from automated tester" },
-    { "sleep": 0.5 },
-    { "text": "x", "repeat": 10000 },
-    { "sleep": 0.5 },
-    { "text": "/logout" }
-  ]
-}
-```
-
-The included starter script is [examples/chat_client_input_script.json](/d:/Code/BCIT/Comp4985/COMP4895TestProgram/examples/chat_client_input_script.json). Adjust the commands and delays to match your client's actual UI flow.
-If your client supports message history, edit, or delete through slash commands or menu actions, add those client-specific steps to your input script so the new `client-messages-read`, `client-message-edit`, and `client-message-delete` stages are exercised automatically.
+  Write a Markdown, JSON, or text report.
+- `--timeout SECONDS`
+  Increase this for slower clients or servers.
+- `--strict rfc`
+  Enforce RFC `0x03` behavior more strictly where supported.
+- `--input-script FILE`
+  Replay scripted stdin to a launched client.
+- `--fail-fast`
+  Stop on the first hard failure.
 
 ## Notes
 
-- This harness is strongest on the server-manager contract because that part is clearly defined in the uploaded project files.
-- `fake-server` is intentionally more configurable because the exact client/server message set is not fully fixed by the files you uploaded here.
-- Fake-peer modes open the listening socket before the target is launched, and they relaunch the target for each case so multi-case suites produce cleaner results.
-- For `fake-server --target client`, the default chat suite now keeps one connection open and records multiple stage results from that session, which avoids the old reconnect timeout problem during manual client testing.
-- The tester now continues through the full suite by default and produces the final report at the end. Use `--fail-fast` if you want the older stop-on-first-failure behavior.
-- Some abuse tests can only truly grade peer robustness when `--launch` is used, because then the tester can see whether the launched process stayed alive.
-- For launched abuse tests, the tester now treats either "stayed running" or "exited cleanly" as a pass. It only fails the case when the process exit looks abnormal, such as a likely crash or signal-style termination.
-- `--input-script` is designed for launched, line-oriented clients. On Windows, when it launches a Linux ELF client through `wsl.exe`, the tester now tries to allocate a pseudo-terminal via `script` inside WSL so stdin-driven TUIs have a better chance of working.
-- On Windows, `--launch` can start normal Windows executables directly. If the target is a Linux ELF binary, launch it from WSL or pass an explicit `wsl.exe ...` command.
-- `client-mark` speaks to the manager using the same 8-byte BIG header format, but it expects discovery, account-create, login/logout, and channel-list request/response types rather than the simpler server-registration flow.
+- On Windows, `--launch` can start Windows executables directly. For Linux binaries, use `wsl.exe -- ...client launch command w/ path`.
+- The tester now continues through the full suite by default and produces the final report at the end.
+- For launched abuse tests, either “stayed running” or “exited cleanly” is treated as a pass. The tester only fails those cases when the exit looks abnormal.
