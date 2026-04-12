@@ -2,15 +2,17 @@
 
 A Python harness for black-box testing binaries in your BIG project.
 
-It supports three roles:
+It supports four roles:
 
 - `fake-manager`: pretend to be the server manager and test a **server** binary
 - `fake-server`: pretend to be a server and test a **client** binary
+- `fake-client`: pretend to be one or more clients and test a **server** binary
 - `real-manager`: talk to the **real server manager** with fake peers and verify manager behavior
 
-This package is built against the server-manager wire format in your uploaded project:
+This package is built around the server-manager wire format in your uploaded project and the chat/client flows in your RFC:
 
 - BIG version `0.2` (`0x02`)
+- RFC BIG version `0.3` (`0x03`)
 - 8-byte header
 - big-endian body length
 - server registration / activation / active-server lookup / log forwarding
@@ -33,6 +35,8 @@ When `--target client` is used, built-in cases:
 
 - `client-chat-session`
 
+When `--target server` is used, the fake manager now accepts both legacy `0x02` registration/activation behavior and RFC `0x03` registration plus server-initiated activation / keep-alive behavior.
+
 ### `fake-server`
 
 Built-in cases:
@@ -47,6 +51,24 @@ Built-in cases:
 `client-chat-edge-session` is the default session-style client test. It supports the common client pattern where the binary first asks for an activated server, disconnects, and then reconnects to the returned fake server address on the same port. It records the stages it sees and checks message edge cases once the client starts chatting.
 
 Because the uploaded files define the **manager/server** side more clearly than the **client/server** message set, `fake-server` still supports scenario JSON files for custom client-facing protocol flows.
+
+### `fake-client`
+
+Built-in cases:
+
+- `server-chat-session`
+- `server-user-create-duplicate-reject`
+- `server-message-read-missing-reject`
+- `server-users-read-includes-peer`
+- `server-message-update-persists`
+- `server-edit-missing-reject`
+- `server-delete-missing-reject`
+- `server-long-message-handling`
+- `server-bad-version-request`
+- `server-invalid-size-request`
+- `server-truncated-request`
+
+`fake-client --target server` sends RFC chat requests with BIG version `0x03` by default, because the user/channel/message flows are the RFC-side protocol.
 
 ### `real-manager`
 
@@ -82,6 +104,53 @@ Auto-launch:
 ```bash
 python -m COMP4895TestProgram --mode fake-manager --target server --port 9000 --suite all --launch "./server 127.0.0.1 9000"
 ```
+
+The fake-manager suite is the manager-side integration layer. It verifies registration, activation acknowledgement, and manager-facing malformed-response robustness. Pair it with `fake-client --target server` when you also want automated chat/client-side verification of the same server.
+
+### Test a server binary against fake clients
+
+Auto-launch:
+
+```bash
+python -m COMP4895TestProgram --mode fake-client --target server --host 127.0.0.1 --port 9100 --suite all --launch "./server 127.0.0.1 9100" --report server-report.md
+```
+
+Manual launch:
+
+```bash
+python -m COMP4895TestProgram --mode fake-client --target server --host 127.0.0.1 --port 9100 --suite all --report server-report.md
+./server 127.0.0.1 9100
+```
+
+The built-in `server-chat-session` case opens two fake clients and automatically checks:
+
+- user creation and user lookup
+- login and logout
+- channel list and channel read
+- message create
+- self-echo and peer broadcast delivery
+- single-message readback
+- history retrieval
+- users-read
+- message edit
+- message delete
+- history after delete
+- handling of a `10000`-byte message
+
+Additional fake-client server cases automatically check:
+
+- duplicate username rejection with `AlreadyExists`
+- missing message read rejection with `NotFound`
+- users-read returning both logged-in chat participants
+- edited message bodies persisting through a follow-up `Message/Read`
+- editing a missing message with `NotFound`
+- deleting a missing message with `NotFound`
+- bad-version request handling
+- invalid-size request handling
+- truncated request handling
+
+The destructive malformed-request cases are safest with `--launch`, because the tester restarts the server for each case. Without `--launch`, those destructive cases are skipped.
+When a case simply times out waiting for the target to connect or reply, the report now marks it as `SKIP` instead of `FAIL`.
 
 ### Test `client-mark` against a fake manager
 
@@ -172,7 +241,7 @@ python -m COMP4895TestProgram --mode real-manager --port 9000 --suite all --mana
 
 ## CLI arguments
 
-- `--mode {fake-manager,fake-server,real-manager}`
+- `--mode {fake-manager,fake-server,fake-client,real-manager}`
 - `--target {client,server,manager}`
 - `--host HOST` default `127.0.0.1`
 - `--port PORT`

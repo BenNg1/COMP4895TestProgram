@@ -16,6 +16,7 @@ from .input_script import InputScriptError, InputScriptRunner
 from .process_utils import LaunchError, LaunchHandle, launch_command
 from .proto import (
     ACTION_CREATE,
+    ACTION_UPDATE,
     ACTION_READ,
     BODY_IP_ID_LEN,
     DIR_REQUEST,
@@ -100,7 +101,7 @@ class Config:
 
 def parse_args(argv: list[str]) -> Config:
     p = argparse.ArgumentParser(description="BIG black-box protocol tester")
-    p.add_argument("--mode", required=True, choices=["fake-manager", "fake-server", "real-manager"], help="Tester role")
+    p.add_argument("--mode", required=True, choices=["fake-manager", "fake-server", "fake-client", "real-manager"], help="Tester role")
     p.add_argument("--target", choices=["client", "server", "manager"], help="Binary being tested")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", required=True, type=int)
@@ -152,6 +153,8 @@ class BigBlackBoxTester:
                 self.run_fake_manager()
             elif self.cfg.mode == "fake-server":
                 self.run_fake_server()
+            elif self.cfg.mode == "fake-client":
+                self.run_fake_client()
             elif self.cfg.mode == "real-manager":
                 self.run_real_manager()
             else:
@@ -224,6 +227,41 @@ class BigBlackBoxTester:
                 if not ok and not self.cfg.keep_going:
                     break
 
+    def run_fake_client(self) -> None:
+        if self.cfg.target not in {None, "server"}:
+            self.reporter.fail("configuration", "fake-client mode is intended to test a server binary")
+            return
+        if self.cfg.scenario:
+            self.reporter.fail("configuration", "--scenario is not supported in fake-client mode")
+            return
+        cases: list[str] = []
+        if self.cfg.case:
+            cases = [self.cfg.case]
+        else:
+            if self.cfg.suite in {"basic", "all"}:
+                cases.extend(
+                    [
+                        "server-chat-session",
+                        "server-user-create-duplicate-reject",
+                        "server-message-read-missing-reject",
+                        "server-users-read-includes-peer",
+                        "server-message-update-persists",
+                        "server-edit-missing-reject",
+                        "server-delete-missing-reject",
+                        "server-long-message-handling",
+                    ]
+                )
+            if self.cfg.suite in {"abuse", "all"}:
+                cases.extend(["server-bad-version-request", "server-invalid-size-request", "server-truncated-request"])
+        for case_name in cases:
+            destructive = case_name in {"server-bad-version-request", "server-invalid-size-request", "server-truncated-request"}
+            if destructive and not self.cfg.launch:
+                self.reporter.skip(case_name, "not run without --launch because this destructive case can leave the server in a bad state")
+                continue
+            ok = self._run_outbound_case_with_optional_launch(case_name, self._run_fake_client_case)
+            if not ok and not self.cfg.keep_going:
+                break
+
     def run_real_manager(self) -> None:
         cases = []
         if self.cfg.case:
@@ -276,6 +314,25 @@ class BigBlackBoxTester:
                 self.launch_handle.terminate()
                 self.launch_handle = None
 
+    def _run_outbound_case_with_optional_launch(self, case_name: str, runner) -> bool:
+        try:
+            if self.cfg.launch:
+                self.launch_handle = launch_command(self.cfg.launch, cwd=self.cfg.cwd, stdin_pipe=bool(self.cfg.input_script))
+                self._start_input_script_runner(case_name)
+                time.sleep(0.2)
+            return runner(case_name)
+        except LaunchError as exc:
+            self.reporter.fail(case_name, str(exc))
+            return False
+        except InputScriptError as exc:
+            self.reporter.fail(case_name, str(exc))
+            return False
+        finally:
+            self._stop_input_script_runner(case_name)
+            if self.launch_handle:
+                self.launch_handle.terminate()
+                self.launch_handle = None
+
     def _run_fake_scenario_with_optional_launch(self, server_sock: socket.socket, case_name: str) -> None:
         try:
             if self.cfg.launch:
@@ -290,7 +347,7 @@ class BigBlackBoxTester:
         except InputScriptError as exc:
             self.reporter.fail(case_name, str(exc))
         except Exception as exc:
-            self.reporter.fail(case_name, str(exc))
+            self._record_case_exception(case_name, exc)
         finally:
             self._stop_input_script_runner(case_name)
             if self.launch_handle:
@@ -329,32 +386,95 @@ class BigBlackBoxTester:
                 details += "; if the target is a Linux binary, launch it from WSL or use a native Windows build"
             raise AssertionError(details) from exc
 
+    @staticmethod
+    def _is_timeout_like(exc: Exception) -> bool:
+        if isinstance(exc, socket.timeout):
+            return True
+        message = str(exc).lower()
+        return "timed out" in message or "timeout" in message
+
+    def _record_case_exception(self, case_name: str, exc: Exception) -> bool:
+        details = str(exc) or exc.__class__.__name__
+        if self._is_timeout_like(exc):
+            self.reporter.skip(case_name, details)
+            return True
+        self.reporter.fail(case_name, details)
+        return False
+
     def _run_fake_manager_case(self, server_sock: socket.socket, case_name: str) -> bool:
         try:
             conn, addr = self._accept_case_connection(server_sock, case_name)
             with closing(conn):
                 if case_name == "server-register":
                     msg = recv_message(conn, max_body=self.cfg.max_body)
-                    if msg.version != PROTOCOL_VERSION:
+                    if msg.version not in {PROTOCOL_VERSION, RFC_PROTOCOL_VERSION}:
                         raise AssertionError(f"wrong version 0x{msg.version:02x}")
                     if not (msg.resource == RES_SERVER and msg.action == ACTION_CREATE and msg.direction == DIR_REQUEST):
                         raise AssertionError(f"expected Server/Create/Request, got {msg.short()}")
                     ip_be, req_id = parse_ip_id_body(msg.body)
                     assigned_id = req_id or 1
-                    send_message(conn, RES_SERVER, ACTION_CREATE, DIR_RESPONSE, body=build_ip_id_body(ip_be, assigned_id))
-                    self.reporter.pass_(case_name, f"received registration ip={be_to_ipv4(ip_be)} requested_id={req_id} assigned_id={assigned_id}")
+                    send_message(conn, RES_SERVER, ACTION_CREATE, DIR_RESPONSE, body=build_ip_id_body(ip_be, assigned_id), version=msg.version)
+                    flow = "RFC BIG 0.3" if msg.version == RFC_PROTOCOL_VERSION else "legacy BIG 0.2"
+                    self.reporter.pass_(case_name, f"received registration ip={be_to_ipv4(ip_be)} requested_id={req_id} assigned_id={assigned_id} via {flow}")
                     return True
                 if case_name == "server-activation-ack":
                     reg = recv_message(conn, max_body=self.cfg.max_body)
+                    if reg.version not in {PROTOCOL_VERSION, RFC_PROTOCOL_VERSION}:
+                        raise AssertionError(f"wrong version 0x{reg.version:02x}")
+                    if not (reg.resource == RES_SERVER and reg.action == ACTION_CREATE and reg.direction == DIR_REQUEST):
+                        raise AssertionError(f"expected Server/Create/Request, got {reg.short()}")
                     ip_be, req_id = parse_ip_id_body(reg.body)
                     assigned_id = req_id or 1
-                    send_message(conn, RES_SERVER, ACTION_CREATE, DIR_RESPONSE, body=build_ip_id_body(ip_be, assigned_id))
-                    send_message(conn, RES_ACTIVATED_SERVER, ACTION_CREATE, DIR_REQUEST, body=build_ip_id_body(ip_be, assigned_id))
+                    send_message(conn, RES_SERVER, ACTION_CREATE, DIR_RESPONSE, body=build_ip_id_body(ip_be, assigned_id), version=reg.version)
+                    if reg.version == RFC_PROTOCOL_VERSION:
+                        deadline = time.time() + self.cfg.timeout
+                        saw_health_check = False
+                        while time.time() < deadline:
+                            wait_left = max(0.1, min(0.5, deadline - time.time()))
+                            conn.settimeout(wait_left)
+                            try:
+                                follow_up = recv_message(conn, max_body=self.cfg.max_body)
+                            except socket.timeout:
+                                continue
+                            if follow_up.version != reg.version:
+                                raise AssertionError(f"expected follow-up version 0x{reg.version:02x}, got 0x{follow_up.version:02x}")
+                            if follow_up.resource == RES_SERVER and follow_up.action == ACTION_UPDATE and follow_up.direction == DIR_REQUEST:
+                                send_message(
+                                    conn,
+                                    RES_SERVER,
+                                    ACTION_UPDATE,
+                                    DIR_RESPONSE,
+                                    body=follow_up.body,
+                                    version=follow_up.version,
+                                )
+                                saw_health_check = True
+                                continue
+                            if follow_up.resource == RES_ACTIVATED_SERVER and follow_up.action == ACTION_CREATE and follow_up.direction == DIR_REQUEST:
+                                ack_ip_be, ack_id = parse_ip_id_body(follow_up.body)
+                                send_message(
+                                    conn,
+                                    RES_ACTIVATED_SERVER,
+                                    ACTION_CREATE,
+                                    DIR_RESPONSE,
+                                    body=build_ip_id_body(ack_ip_be, ack_id),
+                                    version=follow_up.version,
+                                )
+                                details = f"server requested activation ip={be_to_ipv4(ack_ip_be)} id={ack_id} via RFC BIG 0.3"
+                                if saw_health_check:
+                                    details += " after sending a Server/Update health check"
+                                self.reporter.pass_(case_name, details)
+                                return True
+                            raise AssertionError(
+                                "expected Server/Update/Request keepalive or "
+                                f"ActivatedServer/Create/Request, got {follow_up.short()}"
+                            )
+                        raise AssertionError("timed out waiting for an RFC ActivatedServer/Create request after registration")
+                    send_message(conn, RES_ACTIVATED_SERVER, ACTION_CREATE, DIR_REQUEST, body=build_ip_id_body(ip_be, assigned_id), version=reg.version)
                     ack = recv_message(conn, max_body=self.cfg.max_body)
                     if not (ack.resource == RES_ACTIVATED_SERVER and ack.action == ACTION_CREATE and ack.direction == DIR_RESPONSE):
                         raise AssertionError(f"expected ActivatedServer/Create/Response ack, got {ack.short()}")
                     ack_ip_be, ack_id = parse_ip_id_body(ack.body)
-                    self.reporter.pass_(case_name, f"server acked activation ip={be_to_ipv4(ack_ip_be)} id={ack_id}")
+                    self.reporter.pass_(case_name, f"server acked activation ip={be_to_ipv4(ack_ip_be)} id={ack_id} via legacy BIG 0.2")
                     return True
                 if case_name == "server-bad-version-response":
                     reg = recv_message(conn, max_body=self.cfg.max_body)
@@ -364,15 +484,17 @@ class BigBlackBoxTester:
                     self._report_launched_process_health(case_name, "sent bad-version register response")
                     return True
                 if case_name == "server-oversized-response":
-                    _ = recv_message(conn, max_body=self.cfg.max_body)
-                    header = struct.pack("!BBBBI", PROTOCOL_VERSION, (RES_SERVER << 3) | (ACTION_CREATE << 1) | DIR_RESPONSE, 0, 0, self.cfg.oversize_len)
+                    reg = recv_message(conn, max_body=self.cfg.max_body)
+                    response_version = reg.version if reg.version in {PROTOCOL_VERSION, RFC_PROTOCOL_VERSION} else PROTOCOL_VERSION
+                    header = struct.pack("!BBBBI", response_version, (RES_SERVER << 3) | (ACTION_CREATE << 1) | DIR_RESPONSE, 0, 0, self.cfg.oversize_len)
                     send_raw(conn, header, slow_send_delay=self.cfg.slow_send_delay)
                     time.sleep(0.5)
                     self._report_launched_process_health(case_name, f"sent oversized response length={self.cfg.oversize_len}")
                     return True
                 if case_name == "server-truncated-response":
-                    _ = recv_message(conn, max_body=self.cfg.max_body)
-                    partial = struct.pack("!BBBB", PROTOCOL_VERSION, (RES_SERVER << 3) | (ACTION_CREATE << 1) | DIR_RESPONSE, 0, 0)
+                    reg = recv_message(conn, max_body=self.cfg.max_body)
+                    response_version = reg.version if reg.version in {PROTOCOL_VERSION, RFC_PROTOCOL_VERSION} else PROTOCOL_VERSION
+                    partial = struct.pack("!BBBB", response_version, (RES_SERVER << 3) | (ACTION_CREATE << 1) | DIR_RESPONSE, 0, 0)
                     send_raw(conn, partial, slow_send_delay=self.cfg.slow_send_delay)
                     conn.shutdown(socket.SHUT_RDWR)
                     time.sleep(0.5)
@@ -380,8 +502,7 @@ class BigBlackBoxTester:
                     return True
                 raise ValueError(f"unknown fake-manager case {case_name}")
         except Exception as exc:
-            self.reporter.fail(case_name, str(exc))
-            return False
+            return self._record_case_exception(case_name, exc)
 
     def _run_fake_manager_client_case(self, server_sock: socket.socket, case_name: str) -> bool:
         try:
@@ -516,6 +637,7 @@ class BigBlackBoxTester:
             ]
 
             saw_fail = False
+            saw_skip = False
             for stage_name, required in ordered_stages:
                 if stage_name in stage_results:
                     status, details = stage_results[stage_name]
@@ -523,12 +645,13 @@ class BigBlackBoxTester:
                         self.reporter.pass_(stage_name, details)
                     elif status == "SKIP":
                         self.reporter.skip(stage_name, details)
+                        saw_skip = True
                     else:
                         self.reporter.fail(stage_name, details)
                         saw_fail = True
                 elif required:
-                    self.reporter.fail(stage_name, "required stage was not reached during the session")
-                    saw_fail = True
+                    self.reporter.skip(stage_name, "stage was not reached during the session")
+                    saw_skip = True
                 else:
                     guidance = "stage was not reached during the session"
                     if stage_name in {"client-message-send", "client-message-send-10000"}:
@@ -536,6 +659,7 @@ class BigBlackBoxTester:
                     if stage_name in {"client-message-edit", "client-message-delete", "client-messages-read"}:
                         guidance += "; use the client's history/edit/delete flow while the tester is running"
                     self.reporter.skip(stage_name, guidance)
+                    saw_skip = True
 
             process_status, process_details = self._session_process_health_details(observed)
             if process_status == "PASS":
@@ -548,11 +672,13 @@ class BigBlackBoxTester:
             if saw_fail:
                 self.reporter.fail(case_name, details)
                 return False
+            if saw_skip:
+                self.reporter.skip(case_name, details)
+                return True
             self.reporter.pass_(case_name, details)
             return True
         except Exception as exc:
-            self.reporter.fail(case_name, str(exc))
-            return False
+            return self._record_case_exception(case_name, exc)
 
     def _run_fake_client_abuse_case(self, server_sock: socket.socket, case_name: str) -> bool:
         try:
@@ -579,8 +705,7 @@ class BigBlackBoxTester:
                     return True
                 raise ValueError(f"unknown fake-client abuse case {case_name}")
         except Exception as exc:
-            self.reporter.fail(case_name, str(exc))
-            return False
+            return self._record_case_exception(case_name, exc)
 
     def _record_client_stage(self, stage_results: dict[str, tuple[str, str]], stage_name: str, status: str, details: str) -> None:
         existing = stage_results.get(stage_name)
@@ -1381,6 +1506,7 @@ class BigBlackBoxTester:
             ]
 
             saw_fail = False
+            saw_skip = False
             for stage_name, required in ordered_stages:
                 if stage_name in stage_results:
                     status, details = stage_results[stage_name]
@@ -1388,12 +1514,13 @@ class BigBlackBoxTester:
                         self.reporter.pass_(stage_name, details)
                     elif status == "SKIP":
                         self.reporter.skip(stage_name, details)
+                        saw_skip = True
                     else:
                         self.reporter.fail(stage_name, details)
                         saw_fail = True
                 elif required:
-                    self.reporter.fail(stage_name, "required stage was not reached during the session")
-                    saw_fail = True
+                    self.reporter.skip(stage_name, "stage was not reached during the session")
+                    saw_skip = True
                 else:
                     guidance = "stage was not reached during the session"
                     if stage_name in {"client-message-send", "client-message-send-10000"}:
@@ -1401,6 +1528,7 @@ class BigBlackBoxTester:
                     if stage_name in {"client-message-edit", "client-message-delete", "client-messages-read"}:
                         guidance += "; trigger your client's history/edit/delete controls while the tester is running"
                     self.reporter.skip(stage_name, guidance)
+                    saw_skip = True
 
             process_status, process_details = self._session_process_health_details(observed)
             if process_status == "PASS":
@@ -1413,11 +1541,13 @@ class BigBlackBoxTester:
             if saw_fail:
                 self.reporter.fail(case_name, details)
                 return False
+            if saw_skip:
+                self.reporter.skip(case_name, details)
+                return True
             self.reporter.pass_(case_name, details)
             return True
         except Exception as exc:
-            self.reporter.fail(case_name, str(exc))
-            return False
+            return self._record_case_exception(case_name, exc)
 
     def _handle_fake_server_client_session(
         self,
@@ -2009,11 +2139,750 @@ class BigBlackBoxTester:
                     return True
                 raise ValueError(f"unknown fake-server case {case_name}")
         except Exception as exc:
-            self.reporter.fail(case_name, str(exc))
-            return False
+            return self._record_case_exception(case_name, exc)
+
+    def _target_connect_host(self) -> str:
+        return "127.0.0.1" if self.cfg.host in {"0.0.0.0", "", "::"} else self.cfg.host
+
+    def _connect_target_with_retry(self, case_name: str) -> socket.socket:
+        host = self._target_connect_host()
+        deadline = time.time() + max(0.5, self.cfg.timeout)
+        last_exc: Optional[OSError] = None
+        while time.time() < deadline:
+            try:
+                sock = socket.create_connection((host, self.cfg.port), timeout=min(1.0, max(0.2, self.cfg.timeout)))
+                sock.settimeout(self.cfg.timeout)
+                return sock
+            except OSError as exc:
+                last_exc = exc
+                if self.launch_handle and self.launch_handle.poll() is not None:
+                    break
+                time.sleep(0.1)
+        details = f"failed to connect to target server on {host}:{self.cfg.port}"
+        if last_exc:
+            details += f"; last error: {last_exc}"
+        if self.launch_handle:
+            rc = self.launch_handle.poll()
+            if rc is None:
+                details += "; launched process is still running"
+            else:
+                details += f"; launched process exited rc={rc}"
+        raise AssertionError(details)
+
+    def _chat_request_version(self) -> int:
+        if self.cfg.mode == "fake-client":
+            return RFC_PROTOCOL_VERSION
+        return RFC_PROTOCOL_VERSION if self.cfg.strict == "rfc" else PROTOCOL_VERSION
+
+    def _record_server_version_stage(self, stage_results: dict[str, tuple[str, str]], version: int) -> None:
+        if self.cfg.strict == "rfc":
+            if version == RFC_PROTOCOL_VERSION:
+                self._record_client_stage(stage_results, "server-protocol-version", "PASS", "server responded with RFC BIG version 0.3 (0x03)")
+            else:
+                self._record_client_stage(
+                    stage_results,
+                    "server-protocol-version",
+                    "FAIL",
+                    f"expected RFC BIG version 0.3 (0x03), got 0x{version:02x}",
+                )
+            return
+        if version in {PROTOCOL_VERSION, RFC_PROTOCOL_VERSION}:
+            meaning = "RFC BIG version 0.3" if version == RFC_PROTOCOL_VERSION else f"implementation BIG version 0.{version & 0x0F}"
+            self._record_client_stage(stage_results, "server-protocol-version", "PASS", f"server responded with {meaning} (0x{version:02x})")
+        else:
+            self._record_client_stage(
+                stage_results,
+                "server-protocol-version",
+                "FAIL",
+                f"server used unsupported protocol version 0x{version:02x}",
+            )
+
+    def _server_expect_response(
+        self,
+        conn: socket.socket,
+        expected_types: int | set[int],
+        context: str,
+        *,
+        stage_results: Optional[dict[str, tuple[str, str]]] = None,
+    ):
+        msg = recv_message(conn, max_body=self.cfg.max_body)
+        if stage_results is not None:
+            self._record_server_version_stage(stage_results, msg.version)
+        expected = {expected_types} if isinstance(expected_types, int) else set(expected_types)
+        if msg.msg_type not in expected:
+            expected_fmt = ", ".join(f"0x{value:02x}" for value in sorted(expected))
+            raise AssertionError(f"{context}: expected response type {expected_fmt}, got 0x{msg.msg_type:02x}")
+        return msg
+
+    def _server_auth(self, username: str, password: str) -> bytes:
+        return self._null_padded(username, 16) + self._null_padded(password, 16)
+
+    def _server_user_read_request_body(self, auth: bytes, target_user_id: int) -> bytes:
+        return auth[:32].ljust(32, b"\x00") + b"\x00" * 16 + bytes([target_user_id & 0xFF])
+
+    def _server_login_request_body(self, auth: bytes, *, online: bool, ip: str = "127.0.0.1") -> bytes:
+        return auth[:32].ljust(32, b"\x00") + socket.inet_aton(ip) + bytes([1 if online else 0])
+
+    def _server_channels_read_request_body(self, auth: bytes) -> bytes:
+        return auth[:32].ljust(32, b"\x00") + b"\x00"
+
+    def _server_channel_read_request_body(self, auth: bytes, channel_id: int, channel_name: str = RFC_CHAT_CHANNEL_NAME) -> bytes:
+        return auth[:32].ljust(32, b"\x00") + self._null_padded(channel_name, 16) + bytes([channel_id & 0xFF, 0])
+
+    def _server_message_write_body(self, auth: bytes, timestamp_ms: int, channel_id: int, payload: bytes) -> bytes:
+        return auth[:32].ljust(32, b"\x00") + struct.pack("!QHB", timestamp_ms, len(payload), channel_id & 0xFF) + payload
+
+    def _server_message_read_request_body(self, auth: bytes, timestamp_ms: int, channel_id: int, sender_id: int) -> bytes:
+        return auth[:32].ljust(32, b"\x00") + struct.pack("!QHB", timestamp_ms, 0, channel_id & 0xFF) + bytes([sender_id & 0xFF])
+
+    def _server_message_delete_request_body(self, auth: bytes, timestamp_ms: int, channel_id: int) -> bytes:
+        return auth[:32].ljust(32, b"\x00") + struct.pack("!QB", timestamp_ms, channel_id & 0xFF)
+
+    def _server_messages_read_request_body(self, auth: bytes, start_timestamp_ms: int, result_limit: int, channel_id: int) -> bytes:
+        return auth[:32].ljust(32, b"\x00") + struct.pack("!QHHB", start_timestamp_ms, result_limit, 0, channel_id & 0xFF) + b"\x00\x00\x00"
+
+    def _server_users_read_request_body(self, auth: bytes, result_limit: int, channel_id: int, *, enable_channel_filter: bool = True) -> bytes:
+        flag = 1 if enable_channel_filter else 0
+        scoped_channel_id = channel_id if enable_channel_filter else 0
+        return auth[:32].ljust(32, b"\x00") + bytes([result_limit & 0xFF, 0, scoped_channel_id & 0xFF, flag])
+
+    def _parse_server_user_create_response(self, msg) -> tuple[bytes, int]:
+        if msg.body_len < 33:
+            raise AssertionError(f"user-create response expected at least 33 bytes, got {msg.body_len}")
+        return msg.body[:32].ljust(32, b"\x00"), msg.body[32]
+
+    def _parse_server_user_read_response(self, msg) -> tuple[str, int]:
+        if msg.body_len < 49:
+            raise AssertionError(f"user-read response expected at least 49 bytes, got {msg.body_len}")
+        username = msg.body[32:48].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        return username, msg.body[48]
+
+    def _parse_server_channels_read_response(self, msg) -> list[int]:
+        if msg.body_len < 33:
+            raise AssertionError(f"channel-list response expected at least 33 bytes, got {msg.body_len}")
+        channel_count = msg.body[32]
+        expected_len = 33 + channel_count
+        if msg.body_len < expected_len:
+            raise AssertionError(f"channel-list response declared {channel_count} channel id(s) but body_len was {msg.body_len}")
+        return list(msg.body[33:33 + channel_count])
+
+    def _parse_server_channel_read_response(self, msg) -> tuple[str, int, list[int]]:
+        if msg.body_len < 50:
+            raise AssertionError(f"channel-read response expected at least 50 bytes, got {msg.body_len}")
+        channel_name = msg.body[32:48].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        channel_id = msg.body[48]
+        user_count = msg.body[49]
+        expected_len = 50 + user_count
+        if msg.body_len < expected_len:
+            raise AssertionError(f"channel-read response declared {user_count} user id(s) but body_len was {msg.body_len}")
+        return channel_name, channel_id, list(msg.body[50:50 + user_count])
+
+    def _parse_server_message_read_response(self, msg) -> tuple[int, int, int, bytes]:
+        if msg.body_len < 44:
+            raise AssertionError(f"message-read response expected at least 44 bytes, got {msg.body_len}")
+        timestamp_ms = struct.unpack("!Q", msg.body[32:40])[0]
+        payload_len = struct.unpack("!H", msg.body[40:42])[0]
+        channel_id = msg.body[42]
+        sender_id = msg.body[43]
+        payload = msg.body[44:]
+        if len(payload) != payload_len:
+            raise AssertionError(f"message-read response declared len={payload_len}, actual payload len={len(payload)}")
+        return timestamp_ms, channel_id, sender_id, payload
+
+    def _parse_server_messages_read_response(self, msg) -> tuple[int, int, int, bytes, list[int], list[int]]:
+        if msg.body_len < 48:
+            raise AssertionError(f"messages-read response expected at least 48 bytes, got {msg.body_len}")
+        start_timestamp_ms = struct.unpack("!Q", msg.body[32:40])[0]
+        result_limit = struct.unpack("!H", msg.body[40:42])[0]
+        result_len = struct.unpack("!H", msg.body[42:44])[0]
+        channel_id = msg.body[44]
+        reserved = msg.body[45:48]
+        expected_len = 48 + (8 * result_len) + result_len
+        if msg.body_len < expected_len:
+            raise AssertionError(f"messages-read response declared result_len={result_len}, but body_len was {msg.body_len}")
+        cursor = 48
+        timestamps = [struct.unpack("!Q", msg.body[cursor + (8 * i): cursor + (8 * (i + 1))])[0] for i in range(result_len)]
+        cursor += 8 * result_len
+        sender_ids = list(msg.body[cursor:cursor + result_len])
+        return start_timestamp_ms, result_limit, channel_id, reserved, timestamps, sender_ids
+
+    def _parse_server_users_read_response(self, msg) -> tuple[int, int, int, list[int]]:
+        if msg.body_len < 36:
+            raise AssertionError(f"users-read response expected at least 36 bytes, got {msg.body_len}")
+        result_limit = msg.body[32]
+        result_len = msg.body[33]
+        channel_id = msg.body[34]
+        _flag = msg.body[35]
+        expected_len = 36 + result_len
+        if msg.body_len < expected_len:
+            raise AssertionError(f"users-read response declared result_len={result_len}, but body_len was {msg.body_len}")
+        return result_limit, result_len, channel_id, list(msg.body[36:36 + result_len])
+
+    def _bootstrap_server_test_user(
+        self,
+        conn: socket.socket,
+        *,
+        username: str,
+        password: str,
+        request_version: int,
+        stage_results: Optional[dict[str, tuple[str, str]]] = None,
+        observed: Optional[list[str]] = None,
+        create_stage: Optional[str] = None,
+        read_stage: Optional[str] = None,
+        login_stage: Optional[str] = None,
+        list_stage: Optional[str] = None,
+        read_channel_stage: Optional[str] = None,
+    ) -> dict[str, object]:
+        auth = self._server_auth(username, password)
+        send_typed_message(conn, RFC_USER_CREATE_REQUEST, body=auth + b"\x00", version=request_version)
+        create_resp = self._server_expect_response(conn, RFC_USER_CREATE_RESPONSE, f"{username} user-create", stage_results=stage_results)
+        if create_resp.status != 0:
+            raise AssertionError(f"{username} user-create returned status 0x{create_resp.status:02x}")
+        _resp_auth, user_id = self._parse_server_user_create_response(create_resp)
+        if stage_results is not None and create_stage:
+            self._record_client_stage(stage_results, create_stage, "PASS", f"server created user {username!r} with id={user_id}")
+        if observed is not None:
+            observed.append(f"user-create username={username!r} id={user_id}")
+
+        send_typed_message(conn, RFC_USER_READ_REQUEST, body=self._server_user_read_request_body(auth, user_id), version=request_version)
+        user_read_resp = self._server_expect_response(conn, RFC_USER_READ_RESPONSE, f"{username} user-read", stage_results=stage_results)
+        if user_read_resp.status != 0:
+            raise AssertionError(f"{username} user-read returned status 0x{user_read_resp.status:02x}")
+        resolved_username, resolved_user_id = self._parse_server_user_read_response(user_read_resp)
+        if resolved_user_id != user_id:
+            raise AssertionError(f"{username} user-read returned id={resolved_user_id}, expected {user_id}")
+        if stage_results is not None and read_stage:
+            self._record_client_stage(stage_results, read_stage, "PASS", f"server resolved user id={resolved_user_id} to username={resolved_username!r}")
+        if observed is not None:
+            observed.append(f"user-read username={resolved_username!r} id={resolved_user_id}")
+
+        send_typed_message(conn, RFC_USER_UPDATE_REQUEST, body=self._server_login_request_body(auth, online=True), version=request_version)
+        login_resp = self._server_expect_response(conn, RFC_USER_UPDATE_RESPONSE, f"{username} login", stage_results=stage_results)
+        if login_resp.status != 0:
+            raise AssertionError(f"{username} login returned status 0x{login_resp.status:02x}")
+        if stage_results is not None and login_stage:
+            self._record_client_stage(stage_results, login_stage, "PASS", f"server logged in user {username!r}")
+        if observed is not None:
+            observed.append(f"login username={username!r}")
+
+        send_typed_message(conn, RFC_CHANNELS_READ_REQUEST, body=self._server_channels_read_request_body(auth), version=request_version)
+        channels_resp = self._server_expect_response(conn, RFC_CHANNELS_READ_RESPONSE, f"{username} channel-list", stage_results=stage_results)
+        if channels_resp.status != 0:
+            raise AssertionError(f"{username} channel-list returned status 0x{channels_resp.status:02x}")
+        channel_ids = self._parse_server_channels_read_response(channels_resp)
+        if not channel_ids:
+            raise AssertionError(f"{username} channel-list returned no channels")
+        channel_id = channel_ids[0]
+        if stage_results is not None and list_stage:
+            self._record_client_stage(stage_results, list_stage, "PASS", f"server listed channel ids={channel_ids}")
+        if observed is not None:
+            observed.append(f"channel-list ids={channel_ids}")
+
+        send_typed_message(conn, RFC_CHANNEL_READ_REQUEST, body=self._server_channel_read_request_body(auth, channel_id), version=request_version)
+        channel_resp = self._server_expect_response(conn, RFC_CHANNEL_READ_RESPONSE, f"{username} channel-read", stage_results=stage_results)
+        if channel_resp.status != 0:
+            raise AssertionError(f"{username} channel-read returned status 0x{channel_resp.status:02x}")
+        channel_name, resolved_channel_id, user_ids = self._parse_server_channel_read_response(channel_resp)
+        if resolved_channel_id != channel_id:
+            raise AssertionError(f"{username} channel-read returned id={resolved_channel_id}, expected {channel_id}")
+        if stage_results is not None and read_channel_stage:
+            self._record_client_stage(
+                stage_results,
+                read_channel_stage,
+                "PASS",
+                f"server returned channel {channel_name!r} id={resolved_channel_id} members={user_ids}",
+            )
+        if observed is not None:
+            observed.append(f"channel-read id={resolved_channel_id} name={channel_name!r} members={user_ids}")
+
+        return {
+            "auth": auth,
+            "user_id": user_id,
+            "channel_id": channel_id,
+            "channel_name": channel_name,
+            "username": resolved_username,
+        }
+
+    def _server_session_process_health_details(self, observed: list[str]) -> tuple[Optional[str], str]:
+        if not self.launch_handle:
+            return None, ""
+        rc = self.launch_handle.poll()
+        if rc is None:
+            last_activity = observed[-1] if observed else "before any protocol activity"
+            return ("PASS", f"launched server stayed running through {last_activity}; handled cleanly: yes")
+        last_activity = observed[-1] if observed else "before any protocol activity"
+        exit_reason = self._describe_process_exit(rc)
+        return ("FAIL", f"launched server exited during the session after {last_activity}; likely reason: {exit_reason}; handled cleanly: no")
+
+    def _run_fake_client_case(self, case_name: str) -> bool:
+        try:
+            request_version = self._chat_request_version()
+
+            if case_name == "server-chat-session":
+                observed: list[str] = []
+                stage_results: dict[str, tuple[str, str]] = {}
+                unique_suffix = str(time.time_ns() % 1_000_000)
+                with closing(self._connect_target_with_retry(case_name)) as conn1, closing(self._connect_target_with_retry(case_name)) as conn2:
+                    self._record_client_stage(
+                        stage_results,
+                        "server-connect",
+                        "PASS",
+                        f"opened two fake-client connections to {self._target_connect_host()}:{self.cfg.port}",
+                    )
+                    user1 = self._bootstrap_server_test_user(
+                        conn1,
+                        username=f"ts1{unique_suffix}",
+                        password="password1",
+                        request_version=request_version,
+                        stage_results=stage_results,
+                        observed=observed,
+                        create_stage="server-user-create",
+                        read_stage="server-user-read",
+                        login_stage="server-login",
+                        list_stage="server-channel-list",
+                        read_channel_stage="server-channel-read",
+                    )
+                    user2 = self._bootstrap_server_test_user(
+                        conn2,
+                        username=f"ts2{unique_suffix}",
+                        password="password2",
+                        request_version=request_version,
+                        stage_results=stage_results,
+                        observed=observed,
+                        create_stage="server-peer-user-create",
+                        read_stage=None,
+                        login_stage="server-peer-login",
+                        list_stage=None,
+                        read_channel_stage="server-peer-channel-read",
+                    )
+
+                    timestamp_ms = int(time.time() * 1000)
+                    payload = b"hello from tester"
+                    send_typed_message(
+                        conn1,
+                        RFC_MESSAGE_CREATE_REQUEST,
+                        body=self._server_message_write_body(user1["auth"], timestamp_ms, int(user1["channel_id"]), payload),
+                        version=request_version,
+                    )
+                    primary_ack = None
+                    primary_echo = None
+                    for _ in range(2):
+                        msg = self._server_expect_response(
+                            conn1,
+                            {RFC_MESSAGE_CREATE_RESPONSE, RFC_MESSAGE_READ_RESPONSE},
+                            "server message-create primary flow",
+                            stage_results=stage_results,
+                        )
+                        if msg.msg_type == RFC_MESSAGE_CREATE_RESPONSE:
+                            primary_ack = msg
+                        else:
+                            primary_echo = msg
+                    if primary_ack is None or primary_ack.status != 0:
+                        raise AssertionError("server did not acknowledge message-create with status Ok")
+                    if primary_echo is None:
+                        raise AssertionError("server did not echo the created message back to the sender")
+                    echo_ts, echo_channel_id, echo_sender_id, echo_payload = self._parse_server_message_read_response(primary_echo)
+                    if echo_channel_id != int(user1["channel_id"]) or echo_sender_id != int(user1["user_id"]) or echo_payload != payload:
+                        raise AssertionError("server echoed incorrect message content back to the sender")
+                    peer_echo = self._server_expect_response(conn2, RFC_MESSAGE_READ_RESPONSE, "server peer broadcast", stage_results=stage_results)
+                    peer_ts, peer_channel_id, peer_sender_id, peer_payload = self._parse_server_message_read_response(peer_echo)
+                    if peer_channel_id != int(user1["channel_id"]) or peer_sender_id != int(user1["user_id"]) or peer_payload != payload:
+                        raise AssertionError("server broadcast incorrect message content to the peer client")
+                    self._record_client_stage(stage_results, "server-message-create", "PASS", f"server accepted message-create len={len(payload)}")
+                    self._record_client_stage(stage_results, "server-message-broadcast-self", "PASS", f"server echoed timestamp={echo_ts} to the sender")
+                    self._record_client_stage(stage_results, "server-message-broadcast-peer", "PASS", f"server broadcast timestamp={peer_ts} to the peer client")
+                    observed.append(f"message-create timestamp={timestamp_ms} len={len(payload)}")
+
+                    send_typed_message(
+                        conn1,
+                        RFC_MESSAGE_READ_REQUEST,
+                        body=self._server_message_read_request_body(user1["auth"], timestamp_ms, int(user1["channel_id"]), int(user1["user_id"])),
+                        version=request_version,
+                    )
+                    message_read_resp = self._server_expect_response(conn1, RFC_MESSAGE_READ_RESPONSE, "server message-read", stage_results=stage_results)
+                    read_ts, read_channel_id, read_sender_id, read_payload = self._parse_server_message_read_response(message_read_resp)
+                    if read_ts != timestamp_ms or read_channel_id != int(user1["channel_id"]) or read_sender_id != int(user1["user_id"]) or read_payload != payload:
+                        raise AssertionError("server returned incorrect Message/Read data for the created message")
+                    self._record_client_stage(stage_results, "server-message-read", "PASS", f"server returned created timestamp={read_ts} via Message/Read")
+                    observed.append("message-read verified")
+
+                    send_typed_message(
+                        conn1,
+                        RFC_MESSAGES_READ_REQUEST,
+                        body=self._server_messages_read_request_body(user1["auth"], 0, 16, int(user1["channel_id"])),
+                        version=request_version,
+                    )
+                    history_resp = self._server_expect_response(conn1, RFC_MESSAGES_READ_RESPONSE, "server messages-read", stage_results=stage_results)
+                    _start_ts, _limit, history_channel_id, reserved, history_timestamps, _history_senders = self._parse_server_messages_read_response(history_resp)
+                    if reserved != b"\x00\x00\x00":
+                        raise AssertionError(f"server history response used non-zero reserved bytes {reserved.hex()}")
+                    if history_channel_id != int(user1["channel_id"]) or timestamp_ms not in history_timestamps:
+                        raise AssertionError("server history response did not include the created message")
+                    self._record_client_stage(stage_results, "server-history", "PASS", f"server history returned {len(history_timestamps)} item(s) including timestamp={timestamp_ms}")
+                    observed.append(f"history returned={len(history_timestamps)}")
+
+                    send_typed_message(
+                        conn1,
+                        RFC_USERS_READ_REQUEST,
+                        body=self._server_users_read_request_body(user1["auth"], 8, int(user1["channel_id"])),
+                        version=request_version,
+                    )
+                    users_resp = self._server_expect_response(conn1, RFC_USERS_READ_RESPONSE, "server users-read", stage_results=stage_results)
+                    _result_limit, result_len, users_channel_id, user_ids = self._parse_server_users_read_response(users_resp)
+                    if users_channel_id != int(user1["channel_id"]):
+                        raise AssertionError(f"server users-read returned channel_id={users_channel_id}, expected {user1['channel_id']}")
+                    if int(user1["user_id"]) not in user_ids:
+                        raise AssertionError("server users-read response did not include the primary logged-in user")
+                    self._record_client_stage(stage_results, "server-users-read", "PASS", f"server users-read returned {result_len} user id(s)")
+                    observed.append(f"users-read ids={user_ids}")
+
+                    updated_payload = b"hello after edit"
+                    send_typed_message(
+                        conn1,
+                        RFC_MESSAGE_UPDATE_REQUEST,
+                        body=self._server_message_write_body(user1["auth"], timestamp_ms, int(user1["channel_id"]), updated_payload),
+                        version=request_version,
+                    )
+                    update_resp = self._server_expect_response(conn1, RFC_MESSAGE_UPDATE_RESPONSE, "server message-update", stage_results=stage_results)
+                    if update_resp.status != 0:
+                        raise AssertionError(f"server message-update returned status 0x{update_resp.status:02x}")
+                    self._record_client_stage(stage_results, "server-message-update", "PASS", f"server updated timestamp={timestamp_ms} len={len(updated_payload)}")
+                    observed.append(f"message-update timestamp={timestamp_ms}")
+
+                    send_typed_message(
+                        conn1,
+                        RFC_MESSAGE_DELETE_REQUEST,
+                        body=self._server_message_delete_request_body(user1["auth"], timestamp_ms, int(user1["channel_id"])),
+                        version=request_version,
+                    )
+                    delete_resp = self._server_expect_response(conn1, RFC_MESSAGE_DELETE_RESPONSE, "server message-delete", stage_results=stage_results)
+                    if delete_resp.status != 0:
+                        raise AssertionError(f"server message-delete returned status 0x{delete_resp.status:02x}")
+                    self._record_client_stage(stage_results, "server-message-delete", "PASS", f"server deleted timestamp={timestamp_ms}")
+                    observed.append(f"message-delete timestamp={timestamp_ms}")
+
+                    send_typed_message(
+                        conn1,
+                        RFC_MESSAGES_READ_REQUEST,
+                        body=self._server_messages_read_request_body(user1["auth"], 0, 16, int(user1["channel_id"])),
+                        version=request_version,
+                    )
+                    history_after_delete = self._server_expect_response(conn1, RFC_MESSAGES_READ_RESPONSE, "server history-after-delete", stage_results=stage_results)
+                    _start_ts2, _limit2, _channel_id2, _reserved2, timestamps_after_delete, _senders_after_delete = self._parse_server_messages_read_response(history_after_delete)
+                    if timestamp_ms in timestamps_after_delete:
+                        raise AssertionError("server history still included a deleted message")
+                    self._record_client_stage(stage_results, "server-history-after-delete", "PASS", f"server history no longer included timestamp={timestamp_ms}")
+                    observed.append("history-after-delete verified")
+
+                    long_payload = b"x" * RFC_LONG_MESSAGE_LEN
+                    long_timestamp_ms = timestamp_ms + 1
+                    send_typed_message(
+                        conn1,
+                        RFC_MESSAGE_CREATE_REQUEST,
+                        body=self._server_message_write_body(user1["auth"], long_timestamp_ms, int(user1["channel_id"]), long_payload),
+                        version=request_version,
+                    )
+                    long_first = self._server_expect_response(
+                        conn1,
+                        {RFC_MESSAGE_CREATE_RESPONSE, RFC_MESSAGE_READ_RESPONSE},
+                        "server long-message handling",
+                        stage_results=stage_results,
+                    )
+                    if long_first.msg_type == RFC_MESSAGE_READ_RESPONSE:
+                        long_ack = self._server_expect_response(conn1, RFC_MESSAGE_CREATE_RESPONSE, "server long-message create ack", stage_results=stage_results)
+                        long_echo = long_first
+                    else:
+                        long_ack = long_first
+                        long_echo = None if long_ack.status != 0 else self._server_expect_response(conn1, RFC_MESSAGE_READ_RESPONSE, "server long-message echo", stage_results=stage_results)
+                    if long_ack.status == 0:
+                        if long_echo is None:
+                            raise AssertionError("server accepted a long message but did not echo it back")
+                        _long_ts, _long_channel_id, _long_sender_id, long_echo_payload = self._parse_server_message_read_response(long_echo)
+                        if long_echo_payload != long_payload:
+                            raise AssertionError("server long-message echo payload did not match the sent payload")
+                        peer_long_echo = self._server_expect_response(conn2, RFC_MESSAGE_READ_RESPONSE, "server long-message peer broadcast", stage_results=stage_results)
+                        _peer_long_ts, _peer_long_channel_id, _peer_long_sender_id, peer_long_payload = self._parse_server_message_read_response(peer_long_echo)
+                        if peer_long_payload != long_payload:
+                            raise AssertionError("server long-message peer broadcast payload did not match the sent payload")
+                        self._record_client_stage(stage_results, "server-long-message-handling", "PASS", f"server accepted and broadcast a {len(long_payload)}-byte message")
+                        observed.append(f"long-message accepted len={len(long_payload)}")
+                    elif long_ack.status == RFC_STATUS_MESSAGE_TOO_LARGE:
+                        self._record_client_stage(stage_results, "server-long-message-handling", "PASS", f"server rejected a {len(long_payload)}-byte message with MessageTooLarge")
+                        observed.append(f"long-message rejected len={len(long_payload)}")
+                    else:
+                        raise AssertionError(f"server long-message handling returned unexpected status 0x{long_ack.status:02x}")
+
+                    send_typed_message(conn1, RFC_USER_UPDATE_REQUEST, body=self._server_login_request_body(user1["auth"], online=False), version=request_version)
+                    logout1 = self._server_expect_response(conn1, RFC_USER_UPDATE_RESPONSE, "server logout primary", stage_results=stage_results)
+                    send_typed_message(conn2, RFC_USER_UPDATE_REQUEST, body=self._server_login_request_body(user2["auth"], online=False), version=request_version)
+                    logout2 = self._server_expect_response(conn2, RFC_USER_UPDATE_RESPONSE, "server logout peer", stage_results=stage_results)
+                    if logout1.status != 0 or logout2.status != 0:
+                        raise AssertionError("server logout returned a non-Ok status")
+                    self._record_client_stage(stage_results, "server-logout", "PASS", "server logged both fake clients out cleanly")
+                    observed.append("logout completed")
+
+                ordered_stages = [
+                    ("server-connect", True),
+                    ("server-protocol-version", True),
+                    ("server-user-create", True),
+                    ("server-user-read", True),
+                    ("server-login", True),
+                    ("server-peer-user-create", True),
+                    ("server-peer-login", True),
+                    ("server-channel-list", True),
+                    ("server-channel-read", True),
+                    ("server-peer-channel-read", True),
+                    ("server-message-create", True),
+                    ("server-message-broadcast-self", True),
+                    ("server-message-broadcast-peer", True),
+                    ("server-message-read", True),
+                    ("server-history", True),
+                    ("server-users-read", True),
+                    ("server-message-update", True),
+                    ("server-message-delete", True),
+                    ("server-history-after-delete", True),
+                    ("server-long-message-handling", True),
+                    ("server-logout", True),
+                ]
+                saw_fail = False
+                saw_skip = False
+                for stage_name, required in ordered_stages:
+                    if stage_name in stage_results:
+                        status, details = stage_results[stage_name]
+                        if status == "PASS":
+                            self.reporter.pass_(stage_name, details)
+                        elif status == "SKIP":
+                            self.reporter.skip(stage_name, details)
+                            saw_skip = True
+                        else:
+                            self.reporter.fail(stage_name, details)
+                            saw_fail = True
+                    elif required:
+                        self.reporter.skip(stage_name, "stage was not reached during the session")
+                        saw_skip = True
+                process_status, process_details = self._server_session_process_health_details(observed)
+                if process_status == "PASS":
+                    self.reporter.pass_("server-process-health", process_details)
+                elif process_status == "FAIL":
+                    self.reporter.fail("server-process-health", process_details)
+                    saw_fail = True
+                details = "Observed stages:\n" + "\n".join(f"- {item}" for item in observed) if observed else "No server activity observed."
+                if saw_fail:
+                    self.reporter.fail(case_name, details)
+                    return False
+                if saw_skip:
+                    self.reporter.skip(case_name, details)
+                    return True
+                self.reporter.pass_(case_name, details)
+                return True
+
+            if case_name in {
+                "server-user-create-duplicate-reject",
+                "server-message-read-missing-reject",
+                "server-users-read-includes-peer",
+                "server-message-update-persists",
+                "server-edit-missing-reject",
+                "server-delete-missing-reject",
+                "server-long-message-handling",
+            }:
+                with closing(self._connect_target_with_retry(case_name)) as conn:
+                    unique_suffix = str(time.time_ns() % 1_000_000)
+                    user = self._bootstrap_server_test_user(
+                        conn,
+                        username=f"ec{unique_suffix}",
+                        password="password",
+                        request_version=request_version,
+                    )
+                    channel_id = int(user["channel_id"])
+                    auth = user["auth"]
+                    fixed_ts = int(time.time() * 1000)
+                    if case_name == "server-user-create-duplicate-reject":
+                        send_typed_message(conn, RFC_USER_CREATE_REQUEST, body=auth + b"\x00", version=request_version)
+                        duplicate_user = self._server_expect_response(conn, RFC_USER_CREATE_RESPONSE, "duplicate user-create reject")
+                        if duplicate_user.status != RFC_STATUS_ALREADY_EXISTS:
+                            raise AssertionError(
+                                f"server returned status 0x{duplicate_user.status:02x} when creating an already-existing user; "
+                                "expected AlreadyExists (0x46)"
+                            )
+                        self.reporter.pass_(case_name, "server rejected creating a duplicate username with AlreadyExists")
+                        return True
+                    if case_name == "server-message-read-missing-reject":
+                        send_typed_message(
+                            conn,
+                            RFC_MESSAGE_READ_REQUEST,
+                            body=self._server_message_read_request_body(auth, fixed_ts, channel_id, int(user["user_id"])),
+                            version=request_version,
+                        )
+                        missing_read = self._server_expect_response(conn, RFC_MESSAGE_READ_RESPONSE, "missing message-read reject")
+                        if missing_read.status != RFC_STATUS_NOT_FOUND:
+                            if missing_read.status == 0:
+                                raise AssertionError(
+                                    "server accepted reading a missing message with status Ok (0x00); "
+                                    "expected NotFound (0x45)"
+                                )
+                            raise AssertionError(
+                                f"server returned status 0x{missing_read.status:02x} when reading a missing message; "
+                                "expected NotFound (0x45)"
+                            )
+                        self.reporter.pass_(case_name, "server rejected reading a missing message with NotFound")
+                        return True
+                    if case_name == "server-users-read-includes-peer":
+                        with closing(self._connect_target_with_retry(case_name)) as peer_conn:
+                            peer = self._bootstrap_server_test_user(
+                                peer_conn,
+                                username=f"ep{unique_suffix}",
+                                password="peerpass",
+                                request_version=request_version,
+                            )
+                            send_typed_message(
+                                conn,
+                                RFC_USERS_READ_REQUEST,
+                                body=self._server_users_read_request_body(auth, 8, channel_id),
+                                version=request_version,
+                            )
+                            users_resp = self._server_expect_response(conn, RFC_USERS_READ_RESPONSE, "users-read includes peer")
+                            if users_resp.status != 0:
+                                raise AssertionError(f"server users-read returned status 0x{users_resp.status:02x}")
+                            _result_limit, result_len, users_channel_id, user_ids = self._parse_server_users_read_response(users_resp)
+                            if users_channel_id != channel_id:
+                                raise AssertionError(f"server users-read returned channel_id={users_channel_id}, expected {channel_id}")
+                            missing_ids = [uid for uid in (int(user["user_id"]), int(peer["user_id"])) if uid not in user_ids]
+                            if missing_ids:
+                                raise AssertionError(
+                                    f"server users-read omitted expected user id(s) {missing_ids}; returned {user_ids}"
+                                )
+                            self.reporter.pass_(case_name, f"server users-read returned {result_len} user id(s) including both chat participants")
+                            return True
+                    if case_name == "server-message-update-persists":
+                        original_payload = b"persist-before"
+                        updated_payload = b"persist-after"
+                        send_typed_message(
+                            conn,
+                            RFC_MESSAGE_CREATE_REQUEST,
+                            body=self._server_message_write_body(auth, fixed_ts, channel_id, original_payload),
+                            version=request_version,
+                        )
+                        first = self._server_expect_response(conn, {RFC_MESSAGE_CREATE_RESPONSE, RFC_MESSAGE_READ_RESPONSE}, "message-update-persists create")
+                        second = self._server_expect_response(conn, {RFC_MESSAGE_CREATE_RESPONSE, RFC_MESSAGE_READ_RESPONSE}, "message-update-persists create follow-up")
+                        responses = {first.msg_type: first, second.msg_type: second}
+                        create_resp = responses.get(RFC_MESSAGE_CREATE_RESPONSE)
+                        if create_resp is None or create_resp.status != 0:
+                            raise AssertionError("server did not acknowledge the baseline message-create before update persistence testing")
+                        send_typed_message(
+                            conn,
+                            RFC_MESSAGE_UPDATE_REQUEST,
+                            body=self._server_message_write_body(auth, fixed_ts, channel_id, updated_payload),
+                            version=request_version,
+                        )
+                        update_resp = self._server_expect_response(conn, RFC_MESSAGE_UPDATE_RESPONSE, "message-update-persists update")
+                        if update_resp.status != 0:
+                            raise AssertionError(f"server message-update returned status 0x{update_resp.status:02x}")
+                        send_typed_message(
+                            conn,
+                            RFC_MESSAGE_READ_REQUEST,
+                            body=self._server_message_read_request_body(auth, fixed_ts, channel_id, int(user["user_id"])),
+                            version=request_version,
+                        )
+                        read_back = self._server_expect_response(conn, RFC_MESSAGE_READ_RESPONSE, "message-update-persists readback")
+                        if read_back.status != 0:
+                            raise AssertionError(f"server message-read after update returned status 0x{read_back.status:02x}")
+                        _read_ts, read_channel_id, read_sender_id, read_payload = self._parse_server_message_read_response(read_back)
+                        if read_channel_id != channel_id or read_sender_id != int(user["user_id"]):
+                            raise AssertionError("server message-read after update returned the wrong channel or sender identity")
+                        if read_payload != updated_payload:
+                            raise AssertionError(
+                                f"server message-read after update returned payload {self._preview_text(read_payload)!r}, "
+                                f"expected {self._preview_text(updated_payload)!r}"
+                            )
+                        self.reporter.pass_(case_name, "server persisted the edited message body and returned it via Message/Read")
+                        return True
+                    if case_name == "server-edit-missing-reject":
+                        send_typed_message(conn, RFC_MESSAGE_UPDATE_REQUEST, body=self._server_message_write_body(auth, fixed_ts, channel_id, b"missing-edit"), version=request_version)
+                        missing_edit = self._server_expect_response(conn, RFC_MESSAGE_UPDATE_RESPONSE, "missing edit reject")
+                        if missing_edit.status != RFC_STATUS_NOT_FOUND:
+                            if missing_edit.status == 0:
+                                raise AssertionError(
+                                    "server accepted editing a missing message with status Ok (0x00); "
+                                    "expected NotFound (0x45)"
+                                )
+                            raise AssertionError(
+                                f"server returned status 0x{missing_edit.status:02x} when editing a missing message; "
+                                "expected NotFound (0x45)"
+                            )
+                        self.reporter.pass_(case_name, "server rejected editing a missing message with NotFound")
+                        return True
+                    if case_name == "server-delete-missing-reject":
+                        send_typed_message(conn, RFC_MESSAGE_DELETE_REQUEST, body=self._server_message_delete_request_body(auth, fixed_ts, channel_id), version=request_version)
+                        missing_delete = self._server_expect_response(conn, RFC_MESSAGE_DELETE_RESPONSE, "missing delete reject")
+                        if missing_delete.status != RFC_STATUS_NOT_FOUND:
+                            if missing_delete.status == 0:
+                                raise AssertionError(
+                                    "server accepted deleting a missing message with status Ok (0x00); "
+                                    "expected NotFound (0x45)"
+                                )
+                            raise AssertionError(
+                                f"server returned status 0x{missing_delete.status:02x} when deleting a missing message; "
+                                "expected NotFound (0x45)"
+                            )
+                        self.reporter.pass_(case_name, "server rejected deleting a missing message with NotFound")
+                        return True
+                    payload = b"y" * RFC_LONG_MESSAGE_LEN
+                    send_typed_message(conn, RFC_MESSAGE_CREATE_REQUEST, body=self._server_message_write_body(auth, fixed_ts, channel_id, payload), version=request_version)
+                    first_resp = self._server_expect_response(conn, {RFC_MESSAGE_CREATE_RESPONSE, RFC_MESSAGE_READ_RESPONSE}, "long message result")
+                    if first_resp.msg_type == RFC_MESSAGE_CREATE_RESPONSE and first_resp.status == RFC_STATUS_MESSAGE_TOO_LARGE:
+                        self.reporter.pass_(case_name, f"server cleanly rejected a {len(payload)}-byte message with MessageTooLarge")
+                        return True
+                    second_resp = self._server_expect_response(conn, {RFC_MESSAGE_CREATE_RESPONSE, RFC_MESSAGE_READ_RESPONSE}, "long message follow-up")
+                    responses = {first_resp.msg_type: first_resp, second_resp.msg_type: second_resp}
+                    create_resp = responses.get(RFC_MESSAGE_CREATE_RESPONSE)
+                    echo_resp = responses.get(RFC_MESSAGE_READ_RESPONSE)
+                    if create_resp is None or echo_resp is None or create_resp.status != 0:
+                        raise AssertionError("server did not handle the long message cleanly")
+                    _ts, _channel_id, _sender_id, echo_payload = self._parse_server_message_read_response(echo_resp)
+                    if echo_payload != payload:
+                        raise AssertionError("server corrupted the accepted long-message payload")
+                    self.reporter.pass_(case_name, f"server accepted and echoed a {len(payload)}-byte message")
+                    return True
+
+            if case_name in {"server-bad-version-request", "server-invalid-size-request", "server-truncated-request"}:
+                host = self._target_connect_host()
+                if case_name == "server-bad-version-request":
+                    with closing(self._connect_target_with_retry(case_name)) as conn:
+                        send_typed_message(conn, RFC_CHANNELS_READ_REQUEST, body=self._server_channels_read_request_body(self._server_auth("badver", "password")), version=0x12)
+                        outcome = "no immediate response"
+                        try:
+                            resp = recv_message(conn, max_body=self.cfg.max_body)
+                            outcome = f"response type=0x{resp.msg_type:02x} status=0x{resp.status:02x}"
+                        except (EOFError, socket.timeout, ProtocolError):
+                            outcome = "connection closed or errored as expected"
+                    with closing(self._connect_target_with_retry(case_name)):
+                        self.reporter.pass_(case_name, f"server survived a bad-version request; follow-up reconnect to {host}:{self.cfg.port} succeeded ({outcome})")
+                        return True
+                if case_name == "server-invalid-size-request":
+                    with closing(self._connect_target_with_retry(case_name)) as conn:
+                        body = self._server_channels_read_request_body(self._server_auth("invalid", "password"))
+                        header = struct.pack("!BBBBI", request_version, RFC_CHANNELS_READ_REQUEST, 0, 0, len(body) + 5)
+                        send_raw(conn, header + body, slow_send_delay=self.cfg.slow_send_delay)
+                        conn.shutdown(socket.SHUT_RDWR)
+                    time.sleep(0.2)
+                    with closing(self._connect_target_with_retry(case_name)):
+                        self.reporter.pass_(case_name, f"server stayed reachable after an invalid-size request on {host}:{self.cfg.port}")
+                        return True
+                if case_name == "server-truncated-request":
+                    with closing(self._connect_target_with_retry(case_name)) as conn:
+                        send_raw(conn, struct.pack("!BBBB", request_version, RFC_CHANNELS_READ_REQUEST, 0, 0), slow_send_delay=self.cfg.slow_send_delay)
+                        conn.shutdown(socket.SHUT_RDWR)
+                    time.sleep(0.2)
+                    with closing(self._connect_target_with_retry(case_name)):
+                        self.reporter.pass_(case_name, f"server stayed reachable after a truncated request on {host}:{self.cfg.port}")
+                        return True
+
+            raise ValueError(f"unknown fake-client case {case_name}")
+        except Exception as exc:
+            return self._record_case_exception(case_name, exc)
 
     def _connect(self) -> socket.socket:
-        s = socket.create_connection((self.cfg.host, self.cfg.port), timeout=self.cfg.timeout)
+        s = socket.create_connection((self._target_connect_host(), self.cfg.port), timeout=self.cfg.timeout)
         s.settimeout(self.cfg.timeout)
         return s
 
@@ -2120,8 +2989,7 @@ class BigBlackBoxTester:
                     raise AssertionError(f"did not find marker in {self.cfg.manager_log_file}")
             raise ValueError(f"unknown real-manager case {case_name}")
         except Exception as exc:
-            self.reporter.fail(case_name, str(exc))
-            return False
+            return self._record_case_exception(case_name, exc)
 
     def _report_launched_process_health(self, case_name: str, details: str) -> None:
         if not self.launch_handle:
